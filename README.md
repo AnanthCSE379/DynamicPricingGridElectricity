@@ -29,10 +29,8 @@ causal consumer response or actual electrical-grid stability.
 | [response_v2/](norway_energy_crisis/response_v2/README.md) | Upgraded consumer models and sequence evaluation |
 | [pricing_v2/](norway_energy_crisis/pricing_v2/README.md) | Current 48-hour DQN comparison and shared reward accounting |
 | [inspection/](norway_energy_crisis/inspection/README.md) | Training and household dashboard |
-| [analysis/](norway_energy_crisis/analysis/README.md) | Dataset audits and consumer-behaviour investigations |
 | [capacity/](norway_energy_crisis/capacity/README.md) | Earlier regional allocation experiments |
 | [dqn/](norway_energy_crisis/dqn/README.md) | Earlier pricing study and shared simulation/training utilities |
-| [make/legacy.mk](make/legacy.mk) | Commands for earlier studies and diagnostics |
 
 The shared utilities retain their original module paths so frozen experiment
 fingerprints and checkpoint loading remain valid.
@@ -60,8 +58,8 @@ make evaluate-pricing PYTHON=python
 Training uses explicit MPS and `caffeinate -d -i -s -m`. The identical command
 resumes a compatible interrupted run. Choose a fresh `PRICING_OUTPUT` after
 changing fingerprinted code. Evaluation requires completed fits and frozen
-selection. Use `make help` for current commands and `make help-legacy` for earlier
-experiments. The [pricing guide](norway_energy_crisis/pricing_v2/README.md) explains
+selection. Use `make help` for current commands. The
+[pricing guide](norway_energy_crisis/pricing_v2/README.md) explains
 settings, information boundaries, checkpoints and interpretation.
 
 Raw downloads, prepared arrays, weather, papers and `runs/` stay local and are
@@ -70,6 +68,9 @@ inference/training; cloning the code does not download them. Completed reports,
 metrics and unique checkpoints are retained. Regenerable caches from completed
 older experiments were removed. Historical LCL material remains in the ignored
 `local_archive/lcl/` directory.
+
+The retired standalone investigations and their legacy Makefile are available
+locally in `local_archive/retired_scripts_2026_11_07/`.
 
 GitHub Actions runs formatting, lint and every discovered fixture test using
 Python 3.13 with pandas 2 and pandas 3 on CPU. Optional dashboard tests run in the

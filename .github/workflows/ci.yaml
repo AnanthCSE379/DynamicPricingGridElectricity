@@ -63,7 +63,6 @@ jobs:
       - name: Verify Makefile entry points
         run: |
           make help
-          make help-legacy
           make pricing-status PYTHON=python PRICING_OUTPUT="${{ runner.temp }}/no-local-data"
 
       # Tests generate their own data, weather and checkpoints. No private files

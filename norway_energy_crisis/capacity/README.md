@@ -59,11 +59,10 @@ Run from the repository root in the installed Python environment:
 ```sh
 make install-dev PYTHON=python
 make check PYTHON=python
-make capacity-preflight PYTHON=python
-make train-capacity-awake PYTHON=python
+python -u -m norway_energy_crisis.capacity.train --stage audit --device mps
 ```
 
-The equivalent unattended command performs setup, baselines, training and evaluation:
+The unattended command performs setup, baselines, training and evaluation:
 
 ```sh
 caffeinate -d -i -s -m python -u -m norway_energy_crisis.capacity.train \
@@ -71,8 +70,8 @@ caffeinate -d -i -s -m python -u -m norway_energy_crisis.capacity.train \
 ```
 
 Use the same command to resume. `--stage audit`, `baselines`, `train` and `evaluate`
-also expose individual stages. `make evaluate-capacity` evaluates completed fits.
-`DATA_DIR`, `RESPONSE_ROOT` and `CAPACITY_OUTPUT` are Makefile path overrides.
+also expose individual stages. Use `--stage evaluate` for completed fits and
+`--data`, `--response-root` and `--output` to override paths.
 Outputs default to the ignored `norway_energy_crisis/runs/capacity_v1/` directory.
 Raw downloads, prepared data and response checkpoints must already exist locally.
 
@@ -134,16 +133,9 @@ household's positive training-load 1st percentile. This is a declared lower-tail
 support rule, not an identified essential requirement or a validated accuracy
 threshold. A fixed 0.1 kW reservation is available as a comparator.
 
-Run the low-load diagnostics without retraining:
-
-```sh
-make minimum-supply-stress PYTHON=python DEVICE=mps
-```
-
-Outputs go to `runs/minimum_supply_v1/`, including `minimum_supply.json`, measured
-low-load errors, artificial six-hour curtailment probes followed by 66 hours of
-recursion, allocator stress results, a plot and `REPORT.md`. Use a new
-`MINIMUM_SUPPLY_OUTPUT` on rerun.
+The earlier low-load diagnostics are archived locally. Their outputs in
+`runs/minimum_supply_v1/` include `minimum_supply.json`, measured low-load errors,
+artificial curtailment probes, allocator stress results and `REPORT.md`.
 
 Activate the reservation explicitly when constructing an environment:
 

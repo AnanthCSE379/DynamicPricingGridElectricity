@@ -95,8 +95,6 @@ The dashboard shows those summaries without fabricating individual episodes.
 Create clearly labelled deterministic validation replays with:
 
 ```sh
-make dashboard-replay PYTHON=python DEVICE=cpu REPLAY_DAYS=3
-# Or select another DQN / MLP PPO / Transformer PPO fit:
 python -m norway_energy_crisis.inspection.replay \
   --run norway_energy_crisis/runs/capacity_v1/ppo_mlp_seed42 \
   --days 3 --device cpu

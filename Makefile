@@ -16,15 +16,14 @@ DASHBOARD_PORT ?= 8501
 .PHONY: help install install-dev install-dashboard format format-check lint test \
 	check clean-data preprocess prepare response-v2-preflight train-response-v2 \
 	train-response-v2-awake evaluate-response-v2 pricing-preflight pricing-setup \
-	train-pricing train-pricing-awake evaluate-pricing dashboard help-legacy \
+	train-pricing train-pricing-awake evaluate-pricing dashboard \
 	pricing-status
 
 help: ## List the main data, consumer, pricing and dashboard commands.
 	@awk 'BEGIN {FS = ":.*## "; print "Usage: make <target> [NAME=value]\n"} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-25s %s\n", $$1, $$2}' Makefile
 	@printf '%s\n' '' 'Use PYTHON=python to select your environment.' \
 		'PRICING_OUTPUT and REFINEMENT_OUTPUT select experiment folders.' \
-		'Use a fresh output after changing fingerprinted training code.' \
-		'Run make help-legacy for earlier experiments and diagnostics.'
+		'Use a fresh output after changing fingerprinted training code.'
 
 install: ## Install runtime dependencies into the selected Python environment.
 	"$(PYTHON)" -m pip install -r requirements.txt
@@ -114,9 +113,3 @@ pricing-status: ## Read the current pricing stage without starting a process.
 	else \
 		printf '%s\n' 'No pricing run at this path.'; \
 	fi
-
-help-legacy: ## List earlier experiment and diagnostic commands.
-	@awk 'BEGIN {FS = ":.*## "} /^[a-zA-Z0-9_-]+:.*## / {printf "  %-25s %s\n", $$1, $$2}' make/legacy.mk
-
-# Retain earlier commands without crowding the main workflow.
-include make/legacy.mk

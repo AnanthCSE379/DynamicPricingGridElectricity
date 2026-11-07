@@ -41,7 +41,6 @@ Existing prepared data can be reused directly.
 | [response_v2/](response_v2/README.md) | Upgraded Transformer, extra-household pretraining, price-free controls and recursive evaluation |
 | [pricing_v2/](pricing_v2/README.md) | Matched old/upgraded DQN training with 48-hour episodes and state-dependent stress weights |
 | [inspection/](inspection/README.md) | Rewards, actions, household traces, refresh and checkpoint-recovery diagnostics |
-| [analysis/](analysis/README.md) | Price/load support, curtailment probes and 72-hour sliding forecasts |
 | [capacity/](capacity/README.md) | Separate regional allocation study and tested allocators |
 | [dqn/](dqn/README.md) | Original pricing comparison and shared utilities used by later experiments |
 
@@ -55,9 +54,9 @@ make dashboard PYTHON=python
 make pricing-status PYTHON=python
 ```
 
-The main Makefile lists current workflows. `make help-legacy` lists earlier
-training and diagnostic commands. Those commands retain their existing names;
-standalone investigation modules now live under `norway_energy_crisis.analysis`.
+The main Makefile lists current workflows. The standalone investigation scripts
+and their legacy commands are archived locally under
+`local_archive/retired_scripts_2026_11_07/` at the repository root.
 
 ## Results and reproducibility
 

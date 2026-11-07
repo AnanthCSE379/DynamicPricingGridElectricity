@@ -55,7 +55,9 @@ scratch/
 /local_archive/
 /results/
 /plots/
-
+/output/pdf/
+/make/
+/tmp/
 # Model checkpoints, replay snapshots and prepared numeric arrays
 *.pt
 *.pth
