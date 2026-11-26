@@ -1,6 +1,6 @@
 """Training-only features, measured labels, and safe forecast inputs."""
 
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from pathlib import Path
 import json
 
@@ -27,9 +27,12 @@ FEATURES = [
 VERSION = "norway_response_v2"
 
 
+MAX_HORIZON = 336
+
+
 def origins_for(partitions, split, horizon=72, daily=True):
     """Require the full observed history and forecast to stay inside one split."""
-    require(1 <= horizon <= 120, "Unsupported horizon.")
+    require(1 <= horizon <= MAX_HORIZON, "Unsupported horizon.")
     result = [
         t
         for t in range(24, len(partitions) - horizon + 1)
@@ -50,14 +53,32 @@ class ForecastInputs:
     calendar: torch.Tensor
 
     def to(self, device):
-        return ForecastInputs(
-            **{f.name: getattr(self, f.name).to(device) for f in fields(self)}
+        res = ForecastInputs(
+            self.history.to(device),
+            self.static.to(device),
+            self.scales.to(device),
+            self.prices.to(device),
+            self.calendar.to(device),
         )
+        if getattr(self, "temperatures", None) is not None:
+            object.__setattr__(res, "_temperatures", self.temperatures.to(device))
+        return res
 
     def slice(self, start, stop):
-        return ForecastInputs(
-            **{f.name: getattr(self, f.name)[start:stop] for f in fields(self)}
+        res = ForecastInputs(
+            self.history[start:stop],
+            self.static[start:stop],
+            self.scales[start:stop],
+            self.prices[start:stop],
+            self.calendar[start:stop],
         )
+        if getattr(self, "temperatures", None) is not None:
+            object.__setattr__(res, "_temperatures", self.temperatures[start:stop])
+        return res
+
+    @property
+    def temperatures(self):
+        return getattr(self, "_temperatures", None)
 
 
 class FeatureBuilder:
@@ -93,7 +114,16 @@ class FeatureBuilder:
             axis=-1,
         ).astype(np.float32)
 
-    def inputs(self, demand, prices, temperature, times, household_ids, future_prices):
+    def inputs(
+        self,
+        demand,
+        prices,
+        temperature,
+        times,
+        household_ids,
+        future_prices,
+        future_temperatures=None,
+    ):
         require(len(set(household_ids)) == len(household_ids), "Duplicate IDs.")
         require(all(i in self.lookup for i in household_ids), "Unknown household ID.")
         indices = np.array([self.lookup[i] for i in household_ids])
@@ -103,28 +133,58 @@ class FeatureBuilder:
             future_prices.ndim == 2 and len(future_prices) == len(indices),
             "Future prices must be household by horizon.",
         )
-        require(1 <= future_prices.shape[1] <= 120, "Unsupported forecast length.")
+        require(
+            1 <= future_prices.shape[1] <= MAX_HORIZON, "Unsupported forecast length."
+        )
         stamps = np.asarray(times, dtype="datetime64[ns]")
         if stamps.ndim == 1:
             stamps = np.broadcast_to(stamps, history.shape[:2])
         future_times = stamps[:, -1, None] + np.arange(1, future_prices.shape[1] + 1)[
             None
         ] * np.timedelta64(1, "h")
+        # Standardise future temperatures when provided.
+        if future_temperatures is not None:
+            future_temperatures = np.asarray(future_temperatures, dtype=np.float32)
+            require(
+                future_temperatures.shape == future_prices.shape,
+                "future_temperatures must match future_prices shape (batch, horizon).",
+            )
+            t_mean = float(self.state["temperature_mean"])
+            t_std = float(self.state["temperature_std"])
+            future_temp_std = (future_temperatures - t_mean) / t_std
+        else:
+            future_temp_std = None
         return tensor_inputs(
             history,
             self.static[indices],
             self.scales[indices],
             self.base.price(future_prices),
             calendar(future_times),
+            temperatures=future_temp_std,
         )
 
 
-def tensor_inputs(history, static, scales, prices, target_calendar):
+def tensor_inputs(history, static, scales, prices, target_calendar, temperatures=None):
+    """Build a ForecastInputs bundle from numpy arrays.
+
+    temperatures, when provided, must be a (batch, horizon) float32 array of
+    standardised ERA5 temperatures for each future step.  Passing it enables
+    step-by-step temperature updates during rollout instead of freezing the
+    origin value.
+    """
     values = [history, static, scales, prices, target_calendar]
     require(all(np.isfinite(v).all() for v in values), "Nonfinite forecast input.")
-    return ForecastInputs(
-        *(torch.tensor(np.asarray(value), dtype=torch.float32) for value in values)
-    )
+    base = [torch.tensor(np.asarray(v), dtype=torch.float32) for v in values]
+    res = ForecastInputs(*base)
+    if temperatures is not None:
+        temperatures = np.asarray(temperatures, dtype=np.float32)
+        require(np.isfinite(temperatures).all(), "Nonfinite future temperature.")
+        object.__setattr__(
+            res,
+            "_temperatures",
+            torch.tensor(temperatures, dtype=torch.float32),
+        )
+    return res
 
 
 class ConsumerData:
@@ -203,7 +263,10 @@ class ConsumerData:
                     save_json(path, value)
 
     def validate_indices(self, households, origins, horizon):
-        require(1 <= horizon <= 120, "Forecast horizon must be 1 to 120 hours.")
+        require(
+            1 <= horizon <= MAX_HORIZON,
+            f"Forecast horizon must be 1 to {MAX_HORIZON} hours.",
+        )
         h, t = np.asarray(households, dtype=int), np.asarray(origins, dtype=int)
         require(h.shape == t.shape and h.ndim == 1, "Index shapes.")
         require(
@@ -215,11 +278,14 @@ class ConsumerData:
         require(np.all(parts == parts[:, :1]), "Window crosses partition.")
         return h, t
 
-    def inputs(self, households, origins, horizon):
+    def inputs(self, households, origins, horizon, future_temperatures=False):
         """Read history and recorded scenario prices, never future measured loads.
 
         Longer price paths condition retrospective rollouts; they are not a claim
         that several days of market prices were known at the forecast origin.
+        When future_temperatures=True, future ERA5 temperatures are included for
+        the horizon window so that rollout() can update temperature step-by-step
+        instead of freezing the origin value.
         """
         h, t = self.validate_indices(households, origins, horizon)
         past = t[:, None] + np.arange(-24, 0)
@@ -232,12 +298,22 @@ class ConsumerData:
             h,
         )
         future = t[:, None] + np.arange(horizon)
+        if future_temperatures:
+            future_temp_raw = np.asarray(
+                self.temperature[area[:, None], future], dtype=np.float32
+            )
+            t_mean = float(self.state["temperature_mean"])
+            t_std = float(self.state["temperature_std"])
+            future_temp_std = (future_temp_raw - t_mean) / t_std
+        else:
+            future_temp_std = None
         return tensor_inputs(
             history,
             self.features.static[h],
             self.features.scales[h],
             self.features.base.price(self.prices[area[:, None], future]),
             calendar(self.times[future]),
+            temperatures=future_temp_std,
         )
 
     def targets(self, households, origins, horizon):

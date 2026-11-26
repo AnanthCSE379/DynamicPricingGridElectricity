@@ -25,18 +25,30 @@ class ResponseModel(nn.Module):
     nonnegative without imposing a direction of response to price.
     """
 
-    def __init__(self, architecture, lookback, static_size, use_price=True, width=64):
+    def __init__(
+        self,
+        architecture,
+        lookback,
+        static_size,
+        use_price=True,
+        width=64,
+        persistence_decay=0.95,
+    ):
         super().__init__()
         require(
             architecture in ARCHITECTURES and lookback in (5, 24),
             "Unknown architecture/history.",
         )
+        require(0 < persistence_decay <= 1, "Persistence decay must be in (0, 1].")
+        # persistence_decay=1.0 reproduces the original pure-persistence anchor;
+        # values below one pull the anchor toward the visible-history mean.
         self.config = dict(
             architecture=architecture,
             lookback=lookback,
             static_size=static_size,
             use_price=use_price,
             width=width,
+            persistence_decay=float(persistence_decay),
         )
         self.use_price = use_price
         if architecture == "Transformer":
@@ -68,7 +80,12 @@ class ResponseModel(nn.Module):
         """Return one scaled demand per example; raw kWh requires its saved scale."""
         encoded = self.encode_history(history)
         return self.predict_encoded(
-            encoded, static, next_price, target_calendar, history[:, -1, 0]
+            encoded,
+            static,
+            next_price,
+            target_calendar,
+            history[:, -1, 0],
+            rolling_baseline=history[:, :, 0].mean(dim=-1),
         )
 
     def encode_history(self, history):
@@ -83,33 +100,49 @@ class ResponseModel(nn.Module):
         return self.encoder(history)[0][:, -1]
 
     def predict_encoded(
-        self, encoded, static, next_price, target_calendar, previous_demand
+        self,
+        encoded,
+        static,
+        next_price,
+        target_calendar,
+        previous_demand,
+        rolling_baseline=None,
     ):
         """Apply the shared head to histories, optionally across candidate prices.
 
         Leading dimensions may represent households or actions-by-households.
         Keeping this calculation here makes normal and candidate-price inference
         use the same price masking, prediction head and persistence correction.
+        Callers must pass rolling_baseline (mean scaled demand over the visible
+        history) whenever persistence_decay is below one.
         """
         if not self.use_price:
             next_price = torch.zeros_like(next_price)
         correction = self.head(
             torch.cat((encoded, static, next_price[..., None], target_calendar), dim=-1)
         )[..., 0]
-        previous_demand = previous_demand.clamp_min(1e-6)
-        # Inverse softplus anchors a zero head correction at the preceding load.
-        persistence_logit = previous_demand + torch.log(-torch.expm1(-previous_demand))
+        decay = self.config.get("persistence_decay", 1.0)
+        if decay < 1:
+            require(rolling_baseline is not None, "Mean-reverting anchor needs mean.")
+            # Blend the last load with the visible-history mean so the zero-
+            # correction path decays toward a baseline instead of a random walk.
+            anchor = decay * previous_demand + (1 - decay) * rolling_baseline
+        else:
+            anchor = previous_demand
+        anchor = anchor.clamp_min(1e-6)
+        persistence_logit = anchor + torch.log(-torch.expm1(-anchor))
         return torch.nn.functional.softplus(persistence_logit + correction)
 
 
-def rollout(model, batch, horizon=24):
+def rollout(model, batch, horizon=24, temperatures=None, soft_cap=None):
     """Forecast recursively in kWh without reading future demand or weather.
 
     Append each prediction to history, supply the recorded candidate prices and
-    advance known calendar features. Hold temperature at its forecast-origin value.
+    advance known calendar features. Holds origin temperature unless an explicit
+    (batch, horizon) standardized temperatures tensor is passed.
     """
     history = batch["history"]
-    temperature = history[:, -1, 2]
+    origin_temperature = history[:, -1, 2]
     predictions = []
     for step in range(horizon):
         predicted = model(
@@ -117,6 +150,12 @@ def rollout(model, batch, horizon=24):
             batch["static"],
             batch["prices"][:, step],
             batch["calendar"][:, step],
+        )
+        if soft_cap is not None:
+            excess = torch.relu(predicted - soft_cap)
+            predicted = predicted - excess + soft_cap * torch.tanh(excess / soft_cap)
+        temperature = (
+            origin_temperature if temperatures is None else temperatures[:, step]
         )
         predictions.append(predicted * batch["scales"])
         next_row = torch.cat(
@@ -146,7 +185,11 @@ def load_model(path):
         bundle.get("format") == "norway_response_v1",
         "Not a Norwegian response checkpoint.",
     )
-    model = ResponseModel(**bundle["model_config"])
+    config = dict(bundle["model_config"])
+    # Checkpoints saved before the mean-reverting anchor were trained with pure
+    # persistence; keep their original dynamics rather than silently changing them.
+    config.setdefault("persistence_decay", 1.0)
+    model = ResponseModel(**config)
     model.load_state_dict(bundle["weights"])
     return model.eval(), bundle
 
@@ -407,7 +450,23 @@ def train_run(
             ]
             batch = data.batch(households, origins, lookback, horizon)
             predicted = rollout(model, batch, horizon)
-            loss = torch.mean((predicted - batch["target"]) ** 2) / loss_scale
+            pointwise_loss = torch.mean((predicted - batch["target"]) ** 2)
+            # Problem 6 fix: Multi-step energy conservation and drift regularization
+            energy_bias_sq = torch.mean(
+                (predicted.mean(dim=1) - batch["target"].mean(dim=1)) ** 2
+            )
+            if horizon >= 6:
+                k = max(1, horizon // 4)
+                pred_trend = predicted[:, -k:].mean(1) - predicted[:, :k].mean(1)
+                target_trend = (
+                    batch["target"][:, -k:].mean(1) - batch["target"][:, :k].mean(1)
+                )
+                drift_sq = torch.mean((pred_trend - target_trend) ** 2)
+            else:
+                drift_sq = torch.tensor(0.0, device=predicted.device)
+            loss = (
+                pointwise_loss + 0.25 * energy_bias_sq + 0.25 * drift_sq
+            ) / loss_scale
             require(bool(torch.isfinite(loss)), f"Nonfinite training loss: {folder}")
             optimizer.zero_grad()
             loss.backward()

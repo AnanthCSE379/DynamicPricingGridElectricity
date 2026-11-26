@@ -33,7 +33,7 @@ from .evaluation import (
     evaluate,
     read_json,
 )
-from .objective import VERSION
+from .objective import EPISODE_DAYS, HORIZON, VERSION
 from .io import save_json
 from .audit import simulator_audit
 
@@ -85,7 +85,26 @@ def experiment_lock(output):
         lock.unlink(missing_ok=True)
 
 
-def preflight(data, provider, engines, scenarios, cache, output, signature):
+def has_old_checkpoints(folder):
+    if folder is None:
+        return False
+    folder = Path(folder)
+    return all(
+        (folder / f"transformer_24h_seed{s}_price/best.pt").is_file() for s in (42, 7)
+    )
+
+
+def preflight(
+    data,
+    provider,
+    engines,
+    scenarios,
+    cache,
+    output,
+    signature,
+    old_root=None,
+    new_root=None,
+):
     """Require real full-cohort inference/update/recovery before timed training."""
     path = Path(output) / "preflight.json"
     if path.exists() and read_json(path).get("signature") == signature:
@@ -105,7 +124,9 @@ def preflight(data, provider, engines, scenarios, cache, output, signature):
             [p.detach().cpu().clone() for p in m.parameters()] for m in engine.models
         ]
         predicted = engine.predict(env.history, 0.7, env.episode.future_calendar[0])
-        cpu = ResponseEngine(data, family, "cpu")
+        cpu = ResponseEngine(
+            data, family, "cpu", old_root=old_root, new_root=new_root
+        )
         expected = cpu.predict(env.history, 0.7, env.episode.future_calendar[0])
         np.testing.assert_allclose(predicted, expected, rtol=3e-3, atol=3e-4)
         with tempfile.TemporaryDirectory() as temporary:
@@ -121,7 +142,7 @@ def preflight(data, provider, engines, scenarios, cache, output, signature):
             model.set_logger(configure(None, []))
             recorded.bind(model, clock)
             started = time.monotonic()
-            model.learn(48, log_interval=None)
+            model.learn(HORIZON, log_interval=None)
             require(
                 recorded.hour == 0 and model._n_updates > 0,
                 "Incomplete preflight learner block.",
@@ -141,7 +162,7 @@ def preflight(data, provider, engines, scenarios, cache, output, signature):
                 model.predict(restored_observation, deterministic=True)[0],
                 restored.predict(restored_observation, deterministic=True)[0],
             )
-            require(restored.num_timesteps == 48, "Recovery lost decisions.")
+            require(restored.num_timesteps == HORIZON, "Recovery lost decisions.")
             require(
                 all(
                     torch.equal(p.detach().cpu(), value)
@@ -162,12 +183,12 @@ def preflight(data, provider, engines, scenarios, cache, output, signature):
             del restored, model
         del cpu
         torch.mps.empty_cache()
-    control = ResponseEngine(data, "control", "mps")
+    control = ResponseEngine(data, "control", "mps", new_root=new_root)
     control_env = StressPriceEnv(provider, control, scenarios, cache)
     paths = []
     for action in (0, 20):
         control_env.reset(options={"episode_index": 0, "scenario_index": 0})
-        for _ in range(48):
+        for _ in range(HORIZON):
             control_env.step(action)
         paths.append(np.asarray(control_env.demands))
     np.testing.assert_array_equal(*paths)
@@ -193,7 +214,7 @@ def fit(
 ):
     """One wall-clock slot; validation, recording and checkpointing count inside it.
 
-    - Checkpoint only after a complete 48-step episode and learner updates.
+    - Checkpoint only after a complete episode and learner updates.
     - Choose minimum validation cost; exact ties retain the earlier checkpoint.
     - Preserve discarded interactions on recovery without silently extending time.
     """
@@ -331,7 +352,7 @@ def fit(
             < seconds
         ):
             started = time.monotonic()
-            model.learn(48, reset_num_timesteps=False, log_interval=None)
+            model.learn(HORIZON, reset_num_timesteps=False, log_interval=None)
             require(env.hour == 0, "Expected automatic reset at the episode boundary.")
             state["block_reserve"] = max(
                 state["block_reserve"], 1.1 * (time.monotonic() - started)
@@ -384,6 +405,9 @@ def run(
     budget_hours=10.0,
     device="mps",
     stage="all",
+    response_root=None,
+    old_root=None,
+    future_temperatures=False,
 ):
     require(
         device == "mps" and torch.backends.mps.is_available(),
@@ -396,24 +420,40 @@ def run(
     require(budget_hours > 0, "Positive training budget required.")
     torch.set_num_threads(4)
     output = Path(output)
+    new_root = Path(response_root or ROOT / "runs/response_refinement_v2")
+    old_root = Path(old_root or ROOT / "runs/comparison_v1")
+    families = ("old", "new") if has_old_checkpoints(old_root) else ("new",)
+    run_order = tuple((family, seed) for seed in SEEDS for family in families)
     with experiment_lock(output):
         data = PreparedData(ROOT / "prepared")
-        train = EpisodeProvider(data, "train")
-        validation = EpisodeProvider(data, "validation")
+        train = EpisodeProvider(
+            data, "train", use_future_temperature=future_temperatures
+        )
+        validation = EpisodeProvider(
+            data, "validation", use_future_temperature=future_temperatures
+        )
         require(
-            data.households == 717 and len(validation.episodes) == 29,
+            data.households == 717 and len(validation.episodes) == 31 - EPISODE_DAYS,
             "Unexpected cohort/validation coverage.",
         )
         scenarios = calibrate(data)
-        engines = {name: ResponseEngine(data, name, device) for name in ("old", "new")}
+        engines = {
+            name: ResponseEngine(
+                data, name, device, old_root=old_root, new_root=new_root
+            )
+            for name in families
+        }
+        paper_path = ROOT.parent / "Papers/1812.09567v1.pdf"
         settings = dict(
             version=VERSION,
             sources=source_hashes(),
             data=digest(data.folder / "manifest.json"),
             engines={k: v.signature for k, v in engines.items()},
+            families=list(families),
+            future_temperatures=bool(future_temperatures),
             budget_hours=budget_hours,
             seeds=SEEDS,
-            horizon=48,
+            horizon=HORIZON,
             grid=price_grid(2.0).tolist(),
             scenarios=[
                 dict(
@@ -432,12 +472,16 @@ def run(
             python=platform.python_version(),
             device=device,
             observations=(
-                "common saved scales; daily market/reference reveal; no future "
-                "measured demand/weather"
+                "common saved scales; daily market/reference reveal; "
+                + (
+                    "step-by-step ERA5 temperatures; no future measured demand"
+                    if future_temperatures
+                    else "no future measured demand/weather"
+                )
             ),
             paper=dict(
                 path="Papers/1812.09567v1.pdf",
-                sha256=digest(ROOT.parent / "Papers/1812.09567v1.pdf"),
+                sha256=digest(paper_path) if paper_path.is_file() else None,
                 adopted=(
                     "Stateful prices/loads; no assumed backlog or minimum-consumption"
                     " rule."
@@ -467,7 +511,7 @@ def run(
             require(
                 selection_path.exists()
                 and all(
-                    (output / f"{f}_seed{s}/result.json").exists() for f, s in RUN_ORDER
+                    (output / f"{f}_seed{s}/result.json").exists() for f, s in run_order
                 ),
                 "Complete all fits and freeze selection before evaluation.",
             )
@@ -488,6 +532,8 @@ def run(
                 validation_baselines,
                 selection_path,
                 device,
+                new_root=new_root,
+                use_future_temperature=future_temperatures,
             )
             durations["final_evaluation_seconds"] = (
                 durations.get("final_evaluation_seconds", 0)
@@ -500,7 +546,17 @@ def run(
             )
             return
         save_json(output / "status.json", dict(stage="preflight", pid=os.getpid()))
-        preflight(data, train, engines, scenarios, cache, output, protocol)
+        preflight(
+            data,
+            train,
+            engines,
+            scenarios,
+            cache,
+            output,
+            protocol,
+            old_root=old_root,
+            new_root=new_root,
+        )
         if stage == "preflight":
             save_json(output / "status.json", dict(stage="preflight complete"))
             return
@@ -535,7 +591,7 @@ def run(
             )
             env = StressPriceEnv(train, engine, scenarios, cache)
             for index in range(len(train.episodes)):
-                for day in (0, 1):
+                for day in range(EPISODE_DAYS):
                     env.reference_cache.get(index, day)
                 if index % 25 == 0 or index == len(train.episodes) - 1:
                     save_json(
@@ -558,7 +614,7 @@ def run(
         if stage == "setup":
             return
         fits = []
-        for family, seed in RUN_ORDER:
+        for family, seed in run_order:
             require(
                 source_hashes() == settings["sources"],
                 "Source changed during the experiment.",
@@ -572,7 +628,7 @@ def run(
                     cache,
                     output / f"{family}_seed{seed}",
                     seed,
-                    budget_hours * 3600 / 6,
+                    budget_hours * 3600 / len(run_order),
                     protocol,
                     device,
                 )
@@ -618,6 +674,8 @@ def run(
             validation_baselines,
             selection_path,
             device,
+            new_root=new_root,
+            use_future_temperature=future_temperatures,
         )
         durations["final_evaluation_seconds"] = time.monotonic() - started
         save_json(output / "durations.json", durations)
@@ -629,6 +687,23 @@ def main():
     parser.add_argument(
         "--output", type=Path, default=ROOT / "runs/pricing_checkpoint_v1"
     )
+    parser.add_argument(
+        "--response-root",
+        type=Path,
+        default=ROOT / "runs/response_refinement_v2",
+        help="Folder containing upgraded consumer selection.json and checkpoints.",
+    )
+    parser.add_argument(
+        "--old-root",
+        type=Path,
+        default=ROOT / "runs/comparison_v1",
+        help="Optional v1 response folder; omitted automatically if absent.",
+    )
+    parser.add_argument(
+        "--future-temperatures",
+        action="store_true",
+        help="Use step-by-step ERA5 temperatures during rollouts instead of origin.",
+    )
     parser.add_argument("--budget-hours", type=float, default=10.0)
     parser.add_argument("--device", choices=["mps"], default="mps")
     parser.add_argument(
@@ -638,7 +713,15 @@ def main():
     )
     args = parser.parse_args()
     try:
-        run(args.output, args.budget_hours, args.device, args.stage)
+        run(
+            args.output,
+            args.budget_hours,
+            args.device,
+            args.stage,
+            response_root=args.response_root,
+            old_root=args.old_root,
+            future_temperatures=args.future_temperatures,
+        )
     except BaseException as error:
         lock = args.output / "experiment.lock"
         other_writer = lock.exists() and lock.read_text().strip() != str(os.getpid())

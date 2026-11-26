@@ -10,6 +10,7 @@ from norway_energy_crisis.clean_data import ROOT, digest, require
 from norway_energy_crisis.dqn.environment import fingerprint
 from norway_energy_crisis.train_response import load_model as load_old
 from norway_energy_crisis.response_v2.model import load_model as load_new
+from norway_energy_crisis.response_v2.model import SOFT_CAP, soft_ceiling
 
 
 class ResponseEngine:
@@ -122,6 +123,7 @@ class ResponseEngine:
                 data=digest(data.folder / "manifest.json"),
                 source=digest(__file__),
                 recursion="shared_mean_base9_v1",
+                soft_cap=SOFT_CAP,
             )
         )
 
@@ -176,7 +178,8 @@ class ResponseEngine:
             prediction = torch.stack(
                 [m(x, static[start:stop], p, c) for m in self.models]
             ).mean(0)
-            values.append(prediction.cpu().numpy())
+            # Single place the ceiling is applied; append_history stores it as-is.
+            values.append(soft_ceiling(prediction).cpu().numpy())
         demand = np.concatenate(values).reshape(batch, households) * self.scales
         require(
             np.isfinite(demand).all() and (demand >= 0).all(),

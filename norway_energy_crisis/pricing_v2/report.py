@@ -21,6 +21,7 @@ from .evaluation import (
     rollout_episode,
 )
 from .io import save_json
+from .objective import EPISODE_DAYS, HORIZON, JUMP_WEIGHT, NORMALIZATION
 
 
 def value_audit(env, policy, path):
@@ -34,7 +35,7 @@ def value_audit(env, policy, path):
     rows = []
     origins = np.unique(np.linspace(0, len(env.provider.episodes) - 1, 3, dtype=int))
     for number, index in enumerate(origins):
-        for hour in (0, 12, 24, 36):
+        for hour in (0, HORIZON // 4, HORIZON // 2, (3 * HORIZON) // 4):
             observation, _ = env.reset(
                 options={
                     "episode_index": int(index),
@@ -89,15 +90,15 @@ def value_audit(env, policy, path):
 
 
 def continuation_audit(data, env, policies, path):
-    """Append 24 recorded-price hours after the 48-decision episode, diagnostically.
+    """Append 24 recorded-price hours after the episode, diagnostically.
 
     - No additional learned decisions or rewards, deferred energy, or recovery rule.
-    - All 72 hours remain in validation; temperature persists from the first origin.
+    - All HORIZON + 24 hours remain in validation.
     - This exceeds the upgraded consumer's 48-hour training rollout.
     """
     if Path(path).exists():
         return read_json(path)
-    valid = set(origins_for(data.partitions, 1, 72, True).tolist())
+    valid = set(origins_for(data.partitions, 1, HORIZON + 24, True).tolist())
     eligible = [i for i, e in enumerate(env.provider.episodes) if e.origin in valid]
     chosen = np.asarray(eligible)[
         np.linspace(0, len(eligible) - 1, min(3, len(eligible)), dtype=int)
@@ -108,10 +109,12 @@ def continuation_audit(data, env, policies, path):
             for name, policy in policies.items():
                 original = rollout_episode(env, policy, int(index), scenario)
                 controlled = env.history.copy()
-                reference = env.reference_cache.get(int(index), 1)[1].copy()
+                reference = env.reference_cache.get(
+                    int(index), EPISODE_DAYS - 1
+                )[1].copy()
                 capacity = np.asarray(env.scenario.capacity_kw)
                 controlled_values, reference_values = [], []
-                for offset in range(48, 72):
+                for offset in range(HORIZON, HORIZON + 24):
                     stamp = env.episode.origin + offset
                     prices = np.asarray(data.prices[env.area_index, stamp])
                     time_features = calendar(np.array([data.times[stamp]]))[0]
@@ -119,12 +122,18 @@ def continuation_audit(data, env, policies, path):
                     benchmark = env.engine.predict(reference, prices, time_features)
                     controlled_values.append(prediction)
                     reference_values.append(benchmark)
+                    temp_hour = (
+                        np.asarray(data.temperature[env.area_index, stamp])
+                        if getattr(env.provider, "use_future_temperature", False)
+                        else None
+                    )
                     controlled = append_history(
                         controlled,
                         prediction,
                         prices,
                         time_features,
                         env.provider.preprocessor,
+                        temperature=temp_hour,
                     )
                     reference = append_history(
                         reference,
@@ -132,6 +141,7 @@ def continuation_audit(data, env, policies, path):
                         prices,
                         time_features,
                         env.provider.preprocessor,
+                        temperature=temp_hour,
                     )
                 q = np.asarray(controlled_values)
                 q0 = np.asarray(reference_values)
@@ -174,20 +184,35 @@ def final_evaluation(
     validation_baselines,
     selection_path,
     device,
+    new_root=None,
+    use_future_temperature=False,
 ):
     """Freeze selection, compare all seeds on common dynamics and close the study."""
     output = Path(output)
     selection = read_json(selection_path)
     require(selection["frozen_before_test"], "Selection is not frozen.")
-    provider = EpisodeProvider(data, "test", selection_path)
-    require(len(provider.episodes) == 57, "Unexpected follow-up coverage.")
+    provider = EpisodeProvider(
+        data,
+        "test",
+        selection_path,
+        use_future_temperature=use_future_temperature,
+    )
+    require(
+        len(provider.episodes) == 59 - EPISODE_DAYS,
+        "Unexpected follow-up coverage.",
+    )
     engines = {
         **engines,
         "reserved": ResponseEngine(
-            data, "reserved", device, selection_file=selection_path
+            data,
+            "reserved",
+            device,
+            new_root=new_root,
+            selection_file=selection_path,
         ),
-        "control": ResponseEngine(data, "control", device),
+        "control": ResponseEngine(data, "control", device, new_root=new_root),
     }
+    has_old = all(f"old_seed{s}" in selection["fits"] for s in (42, 7, 2026))
     comparisons = {}
     all_results = {}
     for dynamics, engine in engines.items():
@@ -217,24 +242,38 @@ def final_evaluation(
                 print(f"{dynamics}: {name}", flush=True)
                 policies[name] = evaluate(env, model, result_path)
                 del model
-        old = [policies[f"old_seed{s}"] for s in (42, 7, 2026)]
         new = [policies[f"new_seed{s}"] for s in (42, 7, 2026)]
         comparisons[dynamics] = dict(
-            new_minus_old=paired_intervals(new, old),
             new_minus_fixed=paired_intervals(new, [baseline["results"]["fixed"]]),
+            new_minus_market=paired_intervals(new, [baseline["results"]["market"]]),
             new_minus_constant_oracle=paired_intervals(
                 new, [baseline["results"]["constant_oracle"]]
             ),
         )
-        comparisons[dynamics]["physical_differences"] = {
-            metric: paired_intervals(new, old, metric=metric)
-            for metric in (
-                "overload_kwh",
-                "overload_fraction",
-                "household_mean_abs_energy_change",
-                "charge_change_nok",
-            )
-        }
+        if has_old:
+            old = [policies[f"old_seed{s}"] for s in (42, 7, 2026)]
+            comparisons[dynamics]["new_minus_old"] = paired_intervals(new, old)
+            comparisons[dynamics]["physical_differences"] = {
+                metric: paired_intervals(new, old, metric=metric)
+                for metric in (
+                    "overload_kwh",
+                    "overload_fraction",
+                    "household_mean_abs_energy_change",
+                    "charge_change_nok",
+                )
+            }
+        else:
+            comparisons[dynamics]["physical_differences"] = {
+                metric: paired_intervals(
+                    new, [baseline["results"]["market"]], metric=metric
+                )
+                for metric in (
+                    "overload_kwh",
+                    "overload_fraction",
+                    "household_mean_abs_energy_change",
+                    "charge_change_nok",
+                )
+            }
         all_results[dynamics] = dict(policies=policies, baselines=baseline["results"])
         if dynamics == "control":
             reference_cases = baseline["results"]["market"]["days"]
@@ -270,11 +309,14 @@ def final_evaluation(
                 ),
             )
     save_json(output / "comparison.json", comparisons)
-    validation = EpisodeProvider(data, "validation")
+    validation = EpisodeProvider(
+        data, "validation", use_future_temperature=use_future_temperature
+    )
     env = StressPriceEnv(validation, engines["new"], scenarios, cache)
+    audit_names = ("old_seed42", "new_seed42") if has_old else ("new_seed42",)
     models = {
         name: DQN.load(selection["fits"][name]["checkpoint"], device=device)
-        for name in ("old_seed42", "new_seed42")
+        for name in audit_names
     }
     value_audit(env, models["new_seed42"], output / "diagnostics/q_values.json")
     continuation_audit(data, env, models, output / "diagnostics/continuation.json")
@@ -322,13 +364,23 @@ def write_report(output, selection, comparisons, results):
                 f"{stats['energy_change_fraction']:+.2%} | "
                 f"{stats['charge_change_nok']:+.2f} |"
             )
-    primary = comparisons["new"]["new_minus_old"]["7"]
-    sensitivity = comparisons["reserved"]["new_minus_old"]["7"]
+    primary_key = (
+        "new_minus_old"
+        if "new_minus_old" in comparisons["new"]
+        else "new_minus_market"
+    )
+    primary = comparisons["new"][primary_key]["7"]
+    sensitivity = comparisons["reserved"][primary_key]["7"]
     robust = primary["upper"] < 0 and sensitivity["upper"] < 0
+    label = (
+        "New-trained minus old-trained cost"
+        if primary_key == "new_minus_old"
+        else "DQN minus market-pricing cost"
+    )
     conclusion = (
         (
             "Upgraded-simulator training reduced common-simulator cost "
-            "relative to old-simulator training, with a negative paired "
+            "relative to the comparator, with a negative paired "
             "interval under both primary and reserved dynamics."
         )
         if robust
@@ -349,7 +401,8 @@ def write_report(output, selection, comparisons, results):
             "is representative."
         ),
         (
-            "- 717 households, 48 decisions, two separate constructed "
+            f"- 717 households, {HORIZON} decisions ({EPISODE_DAYS} days), "
+            "two separate constructed "
             "regional capacity pools."
         ),
         "- No allocation, forced floor, recovery, backlog or consumer retraining.",
@@ -396,8 +449,8 @@ def write_report(output, selection, comparisons, results):
         "",
         "## Primary paired difference",
         "",
-        "New-trained minus old-trained cost: "
-        f"{comparisons['new']['new_minus_old']['mean_difference']:+.6f}; "
+        f"{label}: "
+        f"{comparisons['new'][primary_key]['mean_difference']:+.6f}; "
         f"seven-day 95% interval [{primary['lower']:+.6f}, "
         f"{primary['upper']:+.6f}].",
         "",
@@ -411,7 +464,7 @@ def write_report(output, selection, comparisons, results):
             "improved."
         ),
         (
-            "A switching benefit additionally requires beating the 48-hour "
+            f"A switching benefit additionally requires beating the {HORIZON}-hour "
             "constant-price oracle. This does not establish that hourly "
             "changes outperform daily changes."
         ),
@@ -456,7 +509,10 @@ def write_report(output, selection, comparisons, results):
     fig, axes = plt.subplots(1, 2, figsize=(12, 4.5))
     for family in ("old", "new"):
         for seed in (42, 7, 2026):
-            history = read_json(Path(output) / f"{family}_seed{seed}/history.json")
+            hist_path = Path(output) / f"{family}_seed{seed}/history.json"
+            if not hist_path.exists():
+                continue
+            history = read_json(hist_path)
             axes[0].plot(
                 [h["seconds"] / 60 for h in history],
                 [h["mean_cost"] for h in history],
@@ -477,6 +533,7 @@ def write_report(output, selection, comparisons, results):
     middle = sorted({r["origin"] for r in outcomes["policies"]["new_seed42"]["days"]})
     origin = middle[len(middle) // 2]
     fig, axes = plt.subplots(3, 1, figsize=(12, 10), sharex=True)
+    hours_axis = np.arange(1, HORIZON + 1)
     for name in (
         "old_seed42",
         "new_seed42",
@@ -486,6 +543,8 @@ def write_report(output, selection, comparisons, results):
         "greedy",
     ):
         result = outcomes["policies"].get(name, outcomes["baselines"].get(name))
+        if result is None:
+            continue
         row = next(
             r
             for r in result["days"]
@@ -493,8 +552,8 @@ def write_report(output, selection, comparisons, results):
         )
         regional = np.asarray(row["regional_kw"])
         for region in range(2):
-            axes[region].plot(np.arange(1, 49), regional[:, region], label=name)
-        axes[2].step(np.arange(1, 49), row["prices"], where="post", label=name)
+            axes[region].plot(hours_axis, regional[:, region], label=name)
+        axes[2].step(hours_axis, row["prices"], where="post", label=name)
     settings = read_json(Path(output) / "settings.json")
     severe = next(s for s in settings["scenarios"] if s["name"] == "severe")
     for region in range(2):
@@ -514,9 +573,13 @@ def write_report(output, selection, comparisons, results):
     fig, ax = plt.subplots(figsize=(11, 4))
     names = list(outcomes["policies"])
     bottom = np.zeros(len(names))
-    for term in ("grid", "energy", "charge"):
+    for term in ("grid", "energy", "charge", "jump"):
+        scale = JUMP_WEIGHT if term == "jump" else 1.0
         values = np.array(
-            [outcomes["policies"][name]["terms"][term] / 7 for name in names]
+            [
+                scale * outcomes["policies"][name]["terms"][term] / NORMALIZATION
+                for name in names
+            ]
         )
         ax.bar(names, values, bottom=bottom, label=term)
         bottom += values
@@ -542,6 +605,8 @@ def write_report(output, selection, comparisons, results):
     plt.close(fig)
     fig, ax = plt.subplots(figsize=(11, 4))
     for name in ("old_seed42", "new_seed42", "fixed", "market"):
+        if name not in combined:
+            continue
         result = combined[name]
         prices = np.asarray([day["prices"] for day in result["days"]]).ravel()
         grid = np.r_[0.05, np.arange(1, 21) / 10]

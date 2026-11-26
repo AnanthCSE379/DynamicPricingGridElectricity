@@ -4,7 +4,15 @@ import numpy as np
 import pandas as pd
 
 from .environment import StressPriceEnv
-from .objective import household_costs, score_trajectory, state_weights
+from .objective import (
+    HORIZON,
+    JUMP_WEIGHT,
+    NORMALIZATION,
+    household_costs,
+    jump_cost,
+    score_trajectory,
+    state_weights,
+)
 from .evaluation import read_json
 from .io import save_json
 
@@ -26,14 +34,26 @@ def mathematical_checks():
         examples[k]["energy"] > 0
         for k in ("suppressed", "inflated", "cancelled_aggregate")
     )
-    # Raising danger never weakens the fixed 1/7 coefficients of either guard.
+    # Raising danger never weakens the fixed 1/NORMALIZATION guard coefficients.
     weights = state_weights([0.5, 0.8, 0.9, 1, 2]).tolist()
     assert weights[0] == 1 and weights[-1] == 5
+    # Verify price-change smoothness: constant price incurs zero jump cost, and
+    # ten small 0.10 steps cost strictly less than one abrupt 1.00 jump.
+    area = np.array([0, 1])
+    smooth_steps = 10 * jump_cost(0.60, [0.50, 0.50], area)
+    abrupt_jump = jump_cost(1.50, [0.50, 0.50], area)
+    assert jump_cost(0.50, [0.50, 0.50], area) == 0.0
+    assert 0 < smooth_steps < abrupt_jump
     return dict(
         examples=examples,
         weights=weights,
-        consumer_coefficient=1 / 7,
-        note="No positive cycling/progress bonuses; all costs are nonnegative.",
+        consumer_coefficient=1 / NORMALIZATION,
+        jump_coefficient=JUMP_WEIGHT / NORMALIZATION,
+        smooth_vs_abrupt_jump=dict(
+            ten_010_steps=float(smooth_steps), one_100_jump=float(abrupt_jump)
+        ),
+        note="No positive cycling/progress bonuses or switch-count penalties; "
+        "all costs are nonnegative.",
     )
 
 
@@ -76,12 +96,12 @@ def simulator_audit(data, providers, engines, scenarios, cache, output):
         return read_json(path)
     results = {"mathematical_checks": mathematical_checks(), "engines": {}}
     patterns = {
-        "minimum": np.zeros(48, int),
-        "maximum": np.full(48, 20),
-        "alternating_extremes": np.tile([0, 20], 24),
-        "first_six_high": np.r_[np.full(6, 20), np.zeros(42, int)],
-        "last_six_high": np.r_[np.zeros(42, int), np.full(6, 20)],
-        "last_six_low": np.r_[np.full(42, 20), np.zeros(6, int)],
+        "minimum": np.zeros(HORIZON, int),
+        "maximum": np.full(HORIZON, 20),
+        "alternating_extremes": np.tile([0, 20], HORIZON // 2),
+        "first_six_high": np.r_[np.full(6, 20), np.zeros(HORIZON - 6, int)],
+        "last_six_high": np.r_[np.zeros(HORIZON - 6, int), np.full(6, 20)],
+        "last_six_low": np.r_[np.full(HORIZON - 6, 20), np.zeros(6, int)],
     }
     for family, engine in engines.items():
         rows = []

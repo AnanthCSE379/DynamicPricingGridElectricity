@@ -7,7 +7,7 @@ import numpy as np
 
 from norway_energy_crisis.clean_data import require
 from norway_energy_crisis.dqn.environment import append_history, atomic_npz
-from .objective import score_trajectory
+from .objective import EPISODE_DAYS, HORIZON, score_trajectory
 from .io import save_json
 
 
@@ -16,12 +16,12 @@ def read_json(path):
 
 
 def rollout_episode(env, policy, index, scenario):
-    """Run exactly 48 legal decisions; check actual rewards against full scoring."""
+    """Run exactly HORIZON legal decisions; check rewards against full scoring."""
     observation, _ = env.reset(
         options={"episode_index": index, "scenario_index": scenario}
     )
     reward_sum = 0.0
-    for _ in range(48):
+    for _ in range(HORIZON):
         action = (
             int(policy.predict(observation, deterministic=True)[0])
             if hasattr(policy, "predict")
@@ -47,7 +47,7 @@ def summarize(days):
         cases=len(days),
         terms={
             k: float(np.mean([d["terms"][k] for d in days]))
-            for k in ("grid", "energy", "charge")
+            for k in ("grid", "energy", "charge", "jump")
         },
         stats={
             k: float(np.mean([d["stats"][k] for d in days])) for k in days[0]["stats"]
@@ -73,12 +73,12 @@ def evaluate(env, policy, output=None):
 def constant_paths(env, index, folder):
     """Enumerate all 21 constants; trajectories do not depend on capacity limits."""
     episode = env.provider.episodes[index]
-    path = (
-        Path(folder)
-        / env.engine.signature
-        / env.provider.split
-        / f"{episode.origin}.npz"
+    temp_tag = (
+        f"{env.engine.signature}_future_temp_h{HORIZON}"
+        if getattr(env.provider, "use_future_temperature", False)
+        else f"{env.engine.signature}_h{HORIZON}"
     )
+    path = Path(folder) / temp_tag / env.provider.split / f"{episode.origin}.npz"
     if path.exists():
         with np.load(path, allow_pickle=False) as saved:
             return saved["demand"]
@@ -86,17 +86,23 @@ def constant_paths(env, index, folder):
         episode.history, (len(env.grid), *episode.history.shape)
     ).copy()
     values = []
-    for hour in range(48):
+    for hour in range(HORIZON):
         predicted = env.engine.predict(
             histories, env.grid[:, None], episode.future_calendar[hour]
         )
         values.append(predicted)
+        temp_hour = (
+            episode.future_temperature[:, hour]
+            if getattr(episode, "future_temperature", None) is not None
+            else None
+        )
         histories = append_history(
             histories,
             predicted,
             env.grid[:, None],
             episode.future_calendar[hour],
             env.provider.preprocessor,
+            temperature=temp_hour,
         )
     demand = np.stack(values, 1)
     require(np.isfinite(demand).all() and (demand >= 0).all(), "Invalid constant path.")
@@ -110,10 +116,10 @@ def constant_scores(env, folder, progress=None):
     for index, episode in enumerate(env.provider.episodes):
         paths = constant_paths(env, index, folder)
         reference = np.concatenate(
-            [env.reference_cache.get(index, d)[0] for d in (0, 1)]
+            [env.reference_cache.get(index, d)[0] for d in range(EPISODE_DAYS)]
         )
         market = np.concatenate(
-            [env.provider.release_prices(index, d) for d in (0, 1)], 1
+            [env.provider.release_prices(index, d) for d in range(EPISODE_DAYS)], 1
         )
         scenarios = []
         for scenario in env.scenarios:
@@ -123,10 +129,10 @@ def constant_scores(env, folder, progress=None):
                     dict(
                         origin=episode.timestamp,
                         scenario=scenario.name,
-                        prices=np.full(48, price).tolist(),
+                        prices=np.full(HORIZON, price).tolist(),
                         **score_trajectory(
                             demand,
-                            np.full(48, price),
+                            np.full(HORIZON, price),
                             reference,
                             market,
                             episode.demand_history[:, -1],

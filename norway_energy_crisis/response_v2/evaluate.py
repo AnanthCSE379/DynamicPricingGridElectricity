@@ -10,21 +10,37 @@ from norway_energy_crisis.clean_data import require, save_json
 from norway_energy_crisis.response_v2.data import origins_for
 from norway_energy_crisis.response_v2.model import (
     ConsumerSimulator,
+    SOFT_CAP,
     append_prediction,
     rollout,
+    soft_ceiling,
 )
 
 
 @torch.inference_mode()
-def forecast(models, data, origins, horizon, device, batch_size=128):
+def forecast(
+    models,
+    data,
+    origins,
+    horizon,
+    device,
+    batch_size=128,
+    future_temperatures=False,
+    soft_cap=SOFT_CAP,
+):
     """Enumerate the same primary households at each declared origin."""
     predictions = []
     for origin in origins:
         day = []
         for start in range(0, len(data.primary), batch_size):
             h = data.primary[start : start + batch_size]
-            inputs = data.inputs(h, np.full(len(h), origin), horizon).to(device)
-            day.append(rollout(models, inputs).cpu().numpy())
+            inputs = data.inputs(
+                h,
+                np.full(len(h), origin),
+                horizon,
+                future_temperatures=future_temperatures,
+            ).to(device)
+            day.append(rollout(models, inputs, soft_cap=soft_cap).cpu().numpy())
         predictions.append(np.concatenate(day))
     require(len(predictions) > 0, "No evaluation origins.")
     return np.stack(predictions)
@@ -218,17 +234,34 @@ def price_curves(models, data, origins, device, batch_size=128):
 
 
 @torch.inference_mode()
-def sequence(models, inputs, normal, high, pulse_hours=0, cap=None, cut_hours=0):
+def sequence(
+    models,
+    inputs,
+    normal,
+    high,
+    pulse_hours=0,
+    cap=None,
+    cut_hours=0,
+    soft_cap=SOFT_CAP,
+):
     """Diagnostic-only altered-consumption feedback; normal rollout never does this."""
     history = inputs.history
-    temperature = history[:, -1, 2]
+    origin_temperature = history[:, -1, 2]
+    future_temperature = getattr(inputs, "temperatures", None)
     requested, consumed = [], []
     for t in range(inputs.prices.shape[1]):
         pulse = 24 <= t < 24 + pulse_hours
         p = torch.full_like(inputs.prices[:, t], high if pulse else normal)
+        temperature = (
+            origin_temperature
+            if future_temperature is None
+            else future_temperature[:, t]
+        )
         scaled = torch.stack(
             [m(history, inputs.static, p, inputs.calendar[:, t]) for m in models]
         ).mean(0)
+        if soft_cap is not None:
+            scaled = soft_ceiling(scaled, soft_cap)
         q = scaled * inputs.scales
         used = q.clamp_max(cap) if cap is not None and 24 <= t < 24 + cut_hours else q
         requested.append(q)
@@ -447,7 +480,8 @@ def write_report(output):
         "price_free_ensemble",
         f"{chosen}_seed2026_price",
     ):
-        value = metrics["natural_low"][f"test_{name}"]["bands"].get("zero_to_positive")
+        entry = metrics["natural_low"].get(f"test_{name}")
+        value = entry["bands"].get("zero_to_positive") if entry else None
         if value:
             low_rows.append(
                 f"| {name} | {value['count']} | {value['rmse']:.5f} | "

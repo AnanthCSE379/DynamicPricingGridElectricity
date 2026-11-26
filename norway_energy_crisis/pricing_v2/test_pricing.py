@@ -39,7 +39,16 @@ from norway_energy_crisis.response_v2.model import (
 from .engine import ResponseEngine
 from .environment import EpisodeProvider, StressPriceEnv
 from .evaluation import evaluate, baselines, paired_intervals
-from .objective import state_weights, stress_cost, household_costs, bounded
+from .objective import (
+    HORIZON,
+    JUMP_WEIGHT,
+    NORMALIZATION,
+    bounded,
+    household_costs,
+    jump_cost,
+    state_weights,
+    stress_cost,
+)
 from .io import save_json
 from . import train
 from .audit import simulator_audit
@@ -106,11 +115,11 @@ class PricingTests(unittest.TestCase):
     def day(self, env, action):
         env.reset(seed=42, options={"episode_index": 0, "scenario_index": 2})
         rewards = []
-        for hour in range(48):
+        for hour in range(HORIZON):
             result = env.step(action(hour) if callable(action) else action)
             rewards.append(result[1])
-            self.assertEqual(result[2], hour == 47)
-            if hour < 47:
+            self.assertEqual(result[2], hour == HORIZON - 1)
+            if hour < HORIZON - 1:
                 self.assertEqual(result[-1]["reward_components"]["energy"], 0)
                 self.assertEqual(result[-1]["reward_components"]["charge"], 0)
         self.assertAlmostEqual(sum(rewards), -100 * result[-1]["cost"], places=7)
@@ -145,26 +154,47 @@ class PricingTests(unittest.TestCase):
             )
         with self.assertRaises(ValueError):
             bounded(-1)
+        # Smooth price-change penalty: unchanged price costs 0, large jumps cost
+        # strictly more than splitting the same change into small hourly steps.
+        area = np.array([0, 1])
+        self.assertEqual(jump_cost(0.5, [0.5, 0.5], area), 0.0)
+        small_steps = 10 * jump_cost(0.6, [0.5, 0.5], area)
+        large_jump = jump_cost(1.5, [0.5, 0.5], area)
+        self.assertGreater(small_steps, 0.0)
+        self.assertLess(small_steps, large_jump)
+        self.assertAlmostEqual(
+            jump_cost(2.0, [0.05, 0.05], area), 1.0, places=10
+        )
+        self.assertEqual(NORMALIZATION, 7.0 + JUMP_WEIGHT)
 
     def test_daily_reveal_has_no_price_reference_or_account_leakage(self):
         changed = EpisodeProvider(self.data, "train")
-        changed._price_days[0] = (changed._price_days[0][0], np.full((2, 24), 99.0))
+        changed._price_days[0] = (
+            changed._price_days[0][0],
+            np.full((2, 24), 99.0),
+            *changed._price_days[0][2:],
+        )
         a, b = self.env(), self.env(changed, folder="changed")
         x, _ = a.reset(options={"episode_index": 0, "scenario_index": 0})
         y, _ = b.reset(options={"episode_index": 0, "scenario_index": 0})
         for key in x:
             np.testing.assert_array_equal(x[key], y[key])
         self.assertTrue((x["known_mask"][24:] == 0).all())
-        self.assertTrue((x["known_prices"].reshape(2, 48)[:, 24:] == 0).all())
+        self.assertTrue((x["known_prices"].reshape(2, HORIZON)[:, 24:] == 0).all())
         for hour in range(24):
             x, *_ = a.step(3)
             y, *_ = b.step(3)
             if hour < 23:
                 for key in x:
                     np.testing.assert_array_equal(x[key], y[key])
-        self.assertTrue((x["known_mask"] == 1).all())
+        self.assertTrue((x["known_mask"][:48] == 1).all())
+        self.assertTrue((x["known_mask"][48:] == 0).all())
         self.assertFalse(np.array_equal(x["known_prices"], y["known_prices"]))
         self.assertEqual(a.known_hours, 48)
+        for _ in range(HORIZON - 24):
+            x, *_ = a.step(3)
+        self.assertTrue((x["known_mask"] == 1).all())
+        self.assertEqual(a.known_hours, HORIZON)
 
     def test_provider_reads_history_only_and_partitions_are_isolated(self):
         class HistoryOnly:
@@ -193,7 +223,9 @@ class PricingTests(unittest.TestCase):
             for episode in EpisodeProvider(self.data, split).episodes:
                 self.assertTrue(
                     (
-                        self.data.partitions[episode.origin - 24 : episode.origin + 48]
+                        self.data.partitions[
+                            episode.origin - 24 : episode.origin + HORIZON
+                        ]
                         == code
                     ).all()
                 )
@@ -207,14 +239,14 @@ class PricingTests(unittest.TestCase):
             env.scenario.capacity_kw
         )
         np.testing.assert_allclose(env.weights[0], state_weights(initial))
-        for hour in range(1, 48):
+        for hour in range(1, HORIZON):
             previous = env.regional_power(env.demands[hour - 1]) / np.asarray(
                 env.scenario.capacity_kw
             )
             np.testing.assert_array_equal(env.weights[hour], state_weights(previous))
         self.assertFalse(env.allocation_enabled)
         self.assertTrue(0 <= result["cost"] <= 1)
-        self.assertEqual(len(env.demands), 48)
+        self.assertEqual(len(env.demands), HORIZON)
         self.assertTrue(env.action_masks().all())
         with self.assertRaises(ValueError):
             env.step(0)
@@ -239,10 +271,10 @@ class PricingTests(unittest.TestCase):
         partial = load_episode(env.store.path, 1)
         self.assertFalse(partial["metadata"]["allocation_enabled"])
         self.assertTrue(np.isnan(partial["context"]["reference"][24:]).all())
-        for _ in range(47):
+        for _ in range(HORIZON - 1):
             env.step(2)
         saved = load_episode(env.store.path, 1)
-        self.assertEqual(saved["steps"].shape[0], 48)
+        self.assertEqual(saved["steps"].shape[0], HORIZON)
         self.assertTrue(np.isfinite(saved["context"]["reference"]).all())
         np.testing.assert_array_equal(
             saved["arrays"]["requested"], saved["arrays"]["delivered"]
@@ -326,17 +358,17 @@ class PricingTests(unittest.TestCase):
             env, "cpu", 42, clock, dict(buffer_size=64, learning_starts=0, batch_size=8)
         )
         env.bind(model, clock)
-        model.learn(48)
+        model.learn(HORIZON)
         state = {"signature": {"fixture": 1}}
         path = self.folder / "resume.pkl"
         save_resume(path, model, env, clock, state, "cpu")
-        model.learn(48, reset_num_timesteps=False)
+        model.learn(HORIZON, reset_num_timesteps=False)
         restored, restored_clock, _ = load_resume(
             path, env, 100, state["signature"], "cpu"
         )
         env.bind(restored, restored_clock)
-        restored.learn(48, reset_num_timesteps=False)
-        self.assertEqual(restored.num_timesteps, 96)
+        restored.learn(HORIZON, reset_num_timesteps=False)
+        self.assertEqual(restored.num_timesteps, 2 * HORIZON)
         self.assertEqual(episodes(env.store.path).discarded.tolist(), [0, 1, 0])
         with self.assertRaises(ValueError):
             load_resume(path, env, 100, {"fixture": 2}, "cpu")
@@ -381,7 +413,7 @@ class PricingTests(unittest.TestCase):
             overrides=dict(buffer_size=64, learning_starts=0, batch_size=8),
         )
         self.assertGreater(fit["updates"], 0)
-        self.assertEqual(fit["decisions"] % 48, 0)
+        self.assertEqual(fit["decisions"] % HORIZON, 0)
         self.assertTrue((self.folder / "tiny_fit/best.zip").exists())
 
     def test_audits_and_report_complete_on_generated_data(self):
@@ -417,7 +449,7 @@ class PricingTests(unittest.TestCase):
                     dict(
                         family=family,
                         seed=seed,
-                        decisions=48,
+                        decisions=HORIZON,
                         updates=0,
                         best_decisions=0,
                         elapsed_seconds=1.0,
@@ -426,7 +458,7 @@ class PricingTests(unittest.TestCase):
                 )
                 save_json(
                     self.folder / name / "history.json",
-                    [dict(seconds=1.0, decisions=48, mean_cost=0.1)],
+                    [dict(seconds=1.0, decisions=HORIZON, mean_cost=0.1)],
                 )
         save_json(self.folder / "fit_summaries.json", fits)
         save_json(
@@ -462,14 +494,14 @@ class PricingTests(unittest.TestCase):
         with patch.dict(os.environ, {"NORWAY_DASHBOARD_RUNS": str(self.folder)}):
             app = AppTest.from_file(str(app_path)).run(timeout=30)
             self.assertFalse(app.exception)
-            for hour in range(47):
+            for hour in range(HORIZON - 1):
                 env.step(hour % 21)
             next(w for w in app.button if w.label == "Refresh now").click().run(
                 timeout=30
             )
             self.assertFalse(app.exception)
             inspector = next(w for w in app.number_input if w.label == "Inspect hour")
-            inspector.set_value(48).run(timeout=30)
+            inspector.set_value(HORIZON).run(timeout=30)
             self.assertFalse(app.exception)
             self.assertTrue(any("grid weight" in m.value.lower() for m in app.caption))
             self.assertFalse(

@@ -4,11 +4,14 @@ import numpy as np
 
 from norway_energy_crisis.clean_data import require
 
-HORIZON = 48
-NORMALIZATION = 7.0
+EPISODE_DAYS = 7
+HORIZON = EPISODE_DAYS * 24
+JUMP_RANGE = 1.95
+JUMP_WEIGHT = 1.0
+NORMALIZATION = 8.0
 REWARD_SCALE = 100.0
 TOLERANCE = 0.05
-VERSION = "regional_stress_smoothstep_5pct_fixed7_v1"
+VERSION = "regional_stress_smoothstep_5pct_jump_fixed8_7d_v3"
 
 
 def bounded(deviation):
@@ -41,6 +44,26 @@ def stress_cost(load_ratio):
         bounded(np.maximum(ratio - 0.90, 0) / 0.10)
         + bounded(np.maximum(ratio - 1, 0) / 0.10)
     )
+
+
+def jump_cost(price, previous_regional, area_index):
+    """Penalize large hourly price changes quadratically; never count switches.
+
+    - Inputs: scalar or 1D candidate price(s) in NOK/kWh, 2-region previous
+      prices, and household region indices.
+    - Output: scalar (for scalar price) or 1D array bounded in [0, 1].
+    - Strictly convex on [0, JUMP_RANGE], so splitting a price change into
+      smaller hourly steps always incurs less cost than a single abrupt jump.
+    """
+    price = np.asarray(price, dtype=np.float64)
+    prior = np.asarray(previous_regional, dtype=np.float64)[area_index]
+    require(
+        np.isfinite(price).all() and np.isfinite(prior).all(),
+        "Invalid price values.",
+    )
+    delta = np.abs(price[..., None] - prior)
+    result = np.mean(np.minimum(delta / JUMP_RANGE, 1.0) ** 2, axis=-1)
+    return float(result) if price.ndim == 0 else result
 
 
 def household_costs(
@@ -106,7 +129,7 @@ def score_trajectory(
     capacity_kw,
     training_median,
 ):
-    """Independently score a full 48-hour trajectory and physical diagnostics.
+    """Independently score a full episode trajectory and physical diagnostics.
 
     - Demand/reference: hours × households, kWh per one-hour interval.
     - Market prices: regions × hours; controlled price: hours, NOK/kWh.
@@ -118,7 +141,7 @@ def score_trajectory(
     ]
     require(
         demand.shape == reference.shape and demand.shape[0] == HORIZON,
-        "Expected a complete 48-hour trajectory.",
+        f"Expected a complete {HORIZON}-hour trajectory.",
     )
     require(
         demand.ndim == 2
@@ -156,11 +179,18 @@ def score_trajectory(
     household_energy_change = (energy - reference_energy) / np.maximum(
         reference_energy, 1e-6
     )
-    costs["grid"] = weighted_grid
-    cost = (weighted_grid + costs["energy"] + costs["charge"]) / NORMALIZATION
-    require(-1e-12 <= cost <= 1 + 1e-12, "Cost outside its mathematical bound.")
     entry_jump = np.abs(prices[0] - np.asarray(previous_prices)[area_index])
     jumps = np.abs(np.diff(prices))
+    step_jumps = np.r_[
+        jump_cost(prices[0], previous_prices, area_index),
+        np.minimum(jumps / JUMP_RANGE, 1.0) ** 2,
+    ]
+    costs["grid"] = weighted_grid
+    costs["jump"] = float(step_jumps.mean())
+    cost = (
+        weighted_grid + costs["energy"] + costs["charge"] + JUMP_WEIGHT * costs["jump"]
+    ) / NORMALIZATION
+    require(-1e-12 <= cost <= 1 + 1e-12, "Cost outside its mathematical bound.")
     stats = dict(
         overload_region_hours=int((ratios > 1).sum()),
         overload_fraction=float((ratios > 1).mean()),

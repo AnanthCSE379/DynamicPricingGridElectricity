@@ -298,6 +298,8 @@ class FrozenResponse:
             self.preprocessor.price(prices), device=self.device
         )
         values = []
+        # Same mean-reverting anchor input that ResponseModel.forward() uses.
+        rolling = history_tensor[None, :, :, 0].mean(-1).expand(action_count, -1)
         for model in self.models:
             encoded = model.encode_history(history_tensor)
             values.append(
@@ -309,6 +311,7 @@ class FrozenResponse:
                         action_count, household_count, -1
                     ),
                     history_tensor[None, :, -1, 0],
+                    rolling_baseline=rolling,
                 )
             )
         result = torch.stack(values).mean(0).cpu().numpy() * self.scales[None]
@@ -319,11 +322,23 @@ class FrozenResponse:
         return result
 
 
-def append_history(history, predicted, raw_prices, target_calendar, preprocessor):
-    """Append predicted demand and chosen prices, retaining the last temperature.
+def append_history(
+    history,
+    predicted,
+    raw_prices,
+    target_calendar,
+    preprocessor,
+    temperature=None,
+):
+    """Append predicted demand and chosen prices; update or retain temperature.
 
     History stays in the saved normalized feature space; predictions arrive in
     kWh and candidate prices in NOK/kWh. Supports single and batched rollouts.
+    Predictions are stored exactly as produced: any ceiling belongs to the
+    engine, so the billed demand and the appended history never disagree.
+
+    temperature: optional raw Celsius for the appended hour (scalar, per
+    household, or batch-by-household). None retains the preceding temperature.
     """
     single = history.ndim == 3
     batched_history = history[None] if single else history
@@ -338,11 +353,21 @@ def append_history(history, predicted, raw_prices, target_calendar, preprocessor
     calendar_features = np.asarray(target_calendar)
     if calendar_features.shape == (6,):
         calendar_features = np.broadcast_to(calendar_features, (batch_size, 6))
+    if temperature is None:
+        temperature_column = batched_history[:, :, -1, 2]
+    else:
+        raw = np.broadcast_to(
+            np.asarray(temperature, dtype=np.float32), (batch_size, household_count)
+        )
+        require(np.isfinite(raw).all(), "Nonfinite temperature.")
+        temperature_column = (
+            raw - preprocessor.state["temperature_mean"]
+        ) / preprocessor.state["temperature_std"]
     next_row = np.concatenate(
         (
             demand[:, :, None],
             price[:, :, None],
-            batched_history[:, :, -1, 2, None],
+            temperature_column[:, :, None],
             np.broadcast_to(
                 calendar_features[:, None], (batch_size, household_count, 6)
             ),
