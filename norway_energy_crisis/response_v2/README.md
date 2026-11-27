@@ -1,29 +1,40 @@
-# Consumer simulator refinement
+# Consumer simulator refinement (`response_v2`)
 
-The Transformer predicts next-hour household consumption from 24 hours of demand,
-prices, regional temperature, calendar features and saved household descriptors.
-Its output is consumption in kWh. Prices are supplied by the caller.
+The Transformer predicts next-hour household consumption (in kWh) from 24 hours
+of normalized demand, log-demand, standardized prices, price steps, regional
+ERA5-Land temperatures, cyclic calendar signals and 59 saved household
+descriptors. Candidate prices are supplied by the caller.
 
-The comparison separates the old persistence head, a direct positive head, and
-extra-household pretraining. All three share linear/log demand features and price
-changes. Configuration A uses the persistence head and 717-household pretraining;
-B uses the direct head and the same cohort; C uses the direct head and all 1,136
-households during pretraining. Pretraining masks all price features because paid
-tariffs are unknown for the extra households. Fine-tuning uses only the 717
-hourly-spot households. Matched price-free controls use the same architecture and
-training phases.
+## Architecture and drift fixes (`response_refinement_v3`)
 
-Natural zero/low-load transitions receive additional sampling coverage, with
-importance weights preserving the uniform household/origin MSE objective. No
-synthetic recovery targets, consumption floors or fixed price-response direction
-are imposed. Forecasts append predicted requests, never forced allocations.
+- **Encoder:** 3 Pre-LayerNorm (`norm_first=True`) Transformer encoder layers,
+  `d_model=128`, 4 attention heads (`d_k=32`), feed-forward width `256` (GELU),
+  dropout `0.1`, sinusoidal positional encoding, and a 2-layer SiLU residual head
+  (**424,321 parameters** per checkpoint). Legacy checkpoints (`d_model=64`,
+  2 Post-LN layers) remain loadable automatically via `load_model()`.
+- **Mean-reverting persistence head (Config A):** Anchors each prediction to
+  `0.95 × prev_load + 0.05 × mean(24h_history)` in inverse-softplus space before
+  adding the learned correction, eliminating random-walk upward drift.
+- **Single soft saturation ceiling (`SOFT_CAP = 2.0`):** Identity up to `2.0×`
+  each household's 95th-percentile load and smoothly bounded above via `tanh`,
+  applied once where predictions are produced so outputs and appended histories
+  always agree.
+- **Live hourly temperatures (`--future-temperatures`):** Multi-day rollouts
+  update each hour with actual ERA5-Land regional temperature instead of
+  freezing hour-0 temperature.
+- **Multi-horizon curriculum & loss:** Trains across horizons
+  `1 → 6 → 24 → 48 → 72` hours (`batch_size=192`, `128` at 72h; AdamW
+  `weight_decay=3e-4`; 5% warmup + cosine LR `1e-3 → 5e-5`) with:
+  `0.5 × MSE_1h + 0.5 × MSE_horizon + 0.25 × energy_bias² + 0.25 × drift_trend²`.
 
-Training uses MPS explicitly. Eight 50-minute fit slots leave time within the
-ten-hour budget for preflight, evaluation and reporting. All runs checkpoint
-approximately every five minutes after a completed update. Resume the identical
-command with unchanged source, dependencies and data. Resumption does not promise
-bitwise-identical MPS optimization. The run lock identifies the owning PID; check
-that process before removing a stale lock after an ungraceful shutdown.
+Configuration screening compares **A** (mean-reverting persistence, 717-household
+pretraining), **B** (direct head, 717 households), and **C** (direct head, all
+1,136 households). Pretraining masks price channels; fine-tuning uses the 717
+hourly-spot households. Matched price-free controls (`_no_price`) share the same
+architecture and schedule. Optional incumbent comparisons (`--incumbent`) are
+skipped automatically when no older `comparison_v1` checkpoints exist.
+
+## Commands
 
 From the repository root:
 
@@ -33,33 +44,33 @@ make response-v2-preflight PYTHON=python
 make train-response-v2-awake PYTHON=python
 ```
 
-The equivalent foreground training command is:
+Direct CLI command (with live ERA5 temperatures and optional fresh output):
 
 ```sh
 PYTORCH_ENABLE_MPS_FALLBACK=0 caffeinate -d -i -s -m \
-  python -u -m norway_energy_crisis.response_v2.train \
-  --stage all --device mps --budget-hours 10
+  python3 -u -m norway_energy_crisis.response_v2.train \
+  --stage all --device mps --budget-hours 10 \
+  --output norway_energy_crisis/runs/response_refinement_v3 \
+  --future-temperatures
 ```
 
-Outputs are separate under `norway_energy_crisis/runs/response_refinement_v2/`:
-status, budget, immutable provenance, feature schema, support diagnostics, fit
-progress and histories, best checkpoints, a frozen selection, forecast arrays,
-natural low-load errors, price curves, seed disagreement, paired sequence probes,
-plots and `REPORT.md`. A completed run retains no resumable optimizer state.
+Outputs live under `norway_energy_crisis/runs/response_refinement_v3/`:
+`selection.json`, Config A checkpoints (`A_seed{42,7,2026}_{price,no_price}`),
+`evaluation.json`, horizon/price/sequence plots and `REPORT.md`.
 
-The simulator API is `ConsumerSimulator(checkpoints, device).forecast(...)` in
-`model.py`. Inputs use raw kWh, NOK/kWh, Celsius, consecutive local dataset hours,
-known household IDs and a supplied future price matrix. It returns one forecast
-per household/hour. An ensemble averages predictions before updating its shared
-histories. Inference receives no measured future demand or temperature.
+## Latest Results (`response_refinement_v3`, Config A selected)
 
-January is development data; February-March is retrospective follow-up because
-these periods were previously examined. Forecast accuracy, price sensitivity and
-artificial cap responses are reported separately. They do not establish causal
-price effects or real consumer behaviour after an outage. Allocation and pricing
-policy retraining are outside this experiment. Existing response and RL artifacts
-remain untouched.
+- Held-out Feb–Mar `revised_ensemble` (seeds 42 & 7):
+  - **24h RMSE:** `0.82956 kWh` (vs. v1 `0.83645` and price-free `0.83364`)
+  - **48h RMSE:** `0.85597 kWh`
+  - **72h RMSE:** `0.87025 kWh` (72h energy bias `+0.61 kWh/hh`)
+- Open-loop 7-day cohort shape correlation vs. recorded smart meters:
+  `r = 0.9205` (Jan validation) and `r = 0.8290` (Feb–Mar test), with `+3.6%`
+  mean level offset and bounded weather-tracking behavior over 14-day rollouts.
 
-Longer retrospective forecasts are conditioned on recorded price paths. This
-does not mean several future days of market prices were known at the origin;
-the one-hour model receives only the candidate price for its current step.
+## Simulator API
+
+`ConsumerSimulator(checkpoints, device).forecast(...)` in `model.py` accepts raw
+kWh, NOK/kWh, Celsius, local timestamps, household IDs and a supplied price
+matrix. Ensembles average predictions before advancing shared histories.
+Forecast accuracy and price sensitivity do not establish causal price effects.

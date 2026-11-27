@@ -1,154 +1,115 @@
-# Pricing checkpoint
+# Dynamic pricing (`pricing_v2`)
 
-This experiment compares DQN trained against the old and upgraded frozen consumer
-models. The primary comparison evaluates both policy groups under the **same**
-upgraded dynamics, with reserved upgraded seed 2026 as a sensitivity case.
-Own-simulator rewards are learning diagnostics, not a consumer-accuracy comparison.
+This package trains and evaluates hourly dynamic electricity pricing policies
+over **7-day (168-hour) episodes** across **717 Norwegian spot-contract
+households** (487 in NO1 Oslo, 230 in NO5 Bergen) using the frozen upgraded
+Transformer simulator (`runs/response_refinement_v3`).
 
-- 717 spot-contract households, in the saved household order.
-- 24 historical hours followed by 48 hourly decisions.
-- One shared price: 0.05, 0.10, 0.20, …, 2.00 NOK/kWh.
-- No allocation, consumption floor, recovery, backlog or consumer retraining.
-- Separate NO1/NO5 limits use measured training aggregates' linear 95th, 90th
-  and 75th percentiles. These are constructed stress scenarios, not feeder ratings.
+- **Primary trainer (`train_ppo.py`):** Single-model **Continuous Residual PPO**
+  with compact 143-dim regional/fairness state, exact telescoping hourly reward
+  shaping, continuous adjustments (`±0.65 NOK/kWh`) around Nord Pool day-ahead
+  prices, and direct evaluation against `market` and `capacity_rule` (no slow
+  `greedy` or brute-force constant enumeration).
+- **Legacy harness (`train.py`):** Multi-seed discrete DQN comparison (retained
+  for reference and fixture test compatibility; supports `new`-only mode when
+  v1 checkpoints are absent).
 
-## Reward and variables
+No physical allocation, consumption floor, backlog or consumer retraining is
+used. Regional limits use training-set 95th (`mild`), 90th (`moderate`) and
+75th (`severe`) historical load percentiles.
 
-- `regional_kw`: regional household hourly kWh summed and divided by one hour.
-- `capacity_kw`: constructed regional average-power limit.
-- `load_ratios`: regional power divided by regional capacity.
-- `grid_weights`: weights chosen from preceding-hour demand, before acting.
-- `energy`: household cumulative consumption, in kWh.
-- `charge`: modeled spot-energy charge, in NOK; not a complete retail bill.
-- Reference quantities come from an independent frozen-model rollout at recorded
-  regional prices, starting from exactly the same measured history.
+## 7-Day Multi-Objective Reward (`objective.py`)
 
-For `B(x) = (x / (1 + x))²`:
+For `B(x) = (x / (1 + x))²` over `HORIZON = 168` hours (`EPISODE_DAYS = 7`):
 
 ```text
-g(z) = 0.5 × [B(max(z − 0.90, 0) / 0.10)
-            + B(max(z − 1.00, 0) / 0.10)]
-u = clip((preceding_load_ratio − 0.80) / 0.20, 0, 1)
-grid_weight = 1 + 4 × u² × (3 − 2u)
+g(z) = 0.5 × [B(max(z − 0.90, 0) / 0.10) + B(max(z − 1.00, 0) / 0.10)]
+u    = clip((preceding_load_ratio − 0.80) / 0.20, 0, 1)
+w    = 1 + 4 × u² × (3 − 2u)       # 1 at ≤80%, 3 at 90%, 5 at ≥100%
+jump = mean_households(min(|p_t − p_{t−1}| / 1.95, 1)²)
 ```
 
-- Weight is 1 at/below 80%, 3 at 90%, and 5 at/above capacity.
-- Energy cost applies `B` to each household's absolute relative energy deviation
-  beyond 5%, divided by 5%. Suppression and inflation are both penalized.
-- Charge cost applies `B` to each household's relative charge increase beyond 5%,
-  divided by 5%. Its denominator is the maximum of absolute reference charge,
-  `0.01 × saved_training_price_median × reference_energy`, and `1e-6`.
-- Reference energy denominators are at least `1e-6`. Negative reference charges
-  remain valid. The saved training median is 0.51654 NOK/kWh.
-- Cost is `(mean_hour_region(weight × g) + energy_cost + charge_cost) / 7`.
-  The fixed divisor bounds cost in [0, 1] without weakening household penalties
-  when grid weights increase.
-- Grid costs are booked hourly; energy/charge costs only at hour 48. Gamma is 1,
-  reward scale is 100, and episode reward equals `−100 × cost` exactly.
-- Flattening, switching and jump penalties are absent; they remain diagnostics.
-  Terminal penalties evaluate the whole episode, not the final action alone.
+- **Grid stress (`grid`):** Hourly weighted regional stress `mean(w × g)`.
+- **Household energy (`energy`):** Two-sided `B` penalty for household 7-day
+  energy deviation beyond `±5%` relative to the market-price reference rollout.
+- **Household bill (`charge`):** One-sided `B` penalty for household 7-day
+  spot-energy charge increase beyond `+5%` (savings receive zero bonus).
+- **Price smoothness (`jump`):** Strictly convex quadratic penalty on hourly
+  price changes (`JUMP_RANGE = 1.95 NOK/kWh`, `JUMP_WEIGHT = 1.0`, no
+  switch-count penalty).
+- **Total cost & reward:**
+  `cost = (grid + energy + charge + jump) / 8.0 ∈ [0, 1]`,
+  `EpisodeReward = −100 × cost`.
 
-This is a soft objective, not masking or a capacity guarantee. Inaccurate consumer
-dynamics may still be exploited. Constant prices, alternating extremes, pulses,
-end effects and cross-household cancellation are audited without retuning weights.
+In `ResidualPriceEnv` (`train_ppo.py`), the cumulative `energy` and `charge`
+guards are delivered smoothly at every hour via exact telescoping potential
+shaping:
+`Φ_t = −(100 / 8) × ((t + 1) / 168) × (energy_t + charge_t)`,
+`r_guard_t = Φ_t − Φ_{t−1}`.
+Summing all 168 hourly rewards reproduces `−100 × score_trajectory()["cost"]`
+to floating-point precision (`< 1e-12`) while eliminating the hour-167 sparse
+reward cliff.
 
-## Information and dynamics
+## Residual PPO Architecture (`train_ppo.py`)
 
-- Both adapters reuse saved preprocessing, static descriptors and frozen weights.
-  Seeds 42/7 receive the same histories; their household mean advances the shared
-  demand history. No monotonic response direction is imposed.
-- Old weights come from `runs/comparison_v1/`; upgraded weights and price-free
-  controls come from `runs/response_refinement_v2/selection.json`.
-- Temperature persists from the origin. Future measured consumption and weather
-  never enter simulation, reference prediction, policy observations or reward.
-- At reset, only the first market day and its independent reference forecast are
-  visible. Day two is released after 24 decisions. Unreleased forecasts/totals are
-  masked in observations and blank in the dashboard.
-- Training ends December 2021. January has 29 eligible validation origins;
-  February–March has 57 follow-up origins. History and all targets remain inside
-  each partition. Training days and capacity scenarios are sampled uniformly.
+- **Compact 143-dim observation:**
+  - Recent 12h regional load/capacity ratios (`24`), scaled prices (`24`), and
+    current + 12h-mean regional temperatures (`4`).
+  - Revealed day-ahead 12h lookahead: Nord Pool market prices (`24`), baseline
+    market-price regional load/capacity forecast (`24`), and validity mask
+    (`12`, strictly zeroed beyond the current revealed day).
+  - Calendar (`6`) + current price/stress/capacity/progress context (`13`).
+  - Running household energy/bill deviation quantiles (`mean, p10, p50, p90`,
+    fraction `> 5%`) and current guard costs (`12`).
+- **Continuous residual action:** `a ∈ [−1, 1]` mapped to
+  `clip(market_price + 0.65 × a, 0.05, 2.00)`. The policy output head is scaled
+  near zero at initialization so step 0 starts at the `market` baseline.
+- **PPO settings:** `[128, 128]` Tanh Actor & Critic (`~35K` params, CPU),
+  frozen Transformer simulator on `mps`, `n_steps=1344` (8 episodes/update),
+  `batch_size=168`, `n_epochs=6`, `gamma=0.99`, `gae_lambda=0.95`,
+  `clip_range=0.2`, `ent_coef=0.003`, linear LR `3e-4 → 3e-5`, `50,400`
+  timesteps (`300` seven-day episodes), single model (`seed=42`).
 
 ## Commands
 
-From the repository root, with local prepared data and consumer checkpoints:
+From the repository root:
 
 ```sh
 make check PYTHON=python
-make pricing-preflight PYTHON=python
-make train-pricing-awake PYTHON=python BUDGET_HOURS=10
+make train-ppo-awake PYTHON=python
+make ppo-status PYTHON=python
 ```
 
-The last command runs preflight, audits, baseline selection, training and final
-evaluation under `caffeinate -d -i -s -m`, with MPS fallback disabled. Run the
-identical command to resume; it does not allocate another ten hours. Override
-`PRICING_OUTPUT` for a new experiment. MPS is required. CPU is used for tests,
-parity verification and replay storage.
+Direct CLI command:
 
 ```sh
-# Optional separate setup, outside the training budget.
-make pricing-setup PYTHON=python
-# Evaluate already-completed, frozen fits without new training.
-make evaluate-pricing PYTHON=python
-# Open the viewer independently; refresh while training runs.
-make dashboard PYTHON=python
+PYTORCH_ENABLE_MPS_FALLBACK=0 caffeinate -d -i -s -m \
+  python3 -u -m norway_energy_crisis.pricing_v2.train_ppo \
+  --response-root norway_energy_crisis/runs/response_refinement_v3 \
+  --output norway_energy_crisis/runs/pricing_ppo_v1
 ```
 
-Preflight checks both 717-household engines against CPU, completes DQN updates,
-verifies recovery and checks 48-hour price-free physical invariance.
+Outputs live in `norway_energy_crisis/runs/pricing_ppo_v1/`:
+`best_ppo.zip`, `history.json`, `selection.json`, `validation/{ppo,market,capacity_rule}.json`,
+`test/{ppo,market,capacity_rule}.json`, `summary.json`, `learning_curve.png`
+and `test_summary.png`.
 
-## Training and recovery
+## Latest Results (`pricing_ppo_v1`)
 
-- Six paired slots: old/new for seed 42, then 7, then 2026; 6,000 seconds each.
-  Setup and final evaluation are measured separately.
-- MultiInputPolicy, 256 → 128 ReLU, batch 64, CPU replay 3,000, learning starts
-  2,400, one update per four decisions, target update 1,000, gradient clip 10,
-  and four supporting CPU threads.
-- Learning rate falls linearly `1e-4 → 1e-5` with consumed slot time. Epsilon
-  falls `1 → 0.05` over its first 30%.
-- Initial, ten-minute and final validation enumerate 29 origins × three scenarios.
-  Validation, recording and saving count inside each slot. Measured reserves
-  protect final validation and complete learner blocks; actual time/overrun are
-  reported.
-- Minimum mean validation cost selects the checkpoint, including the initial
-  untrained policy if it stays best. Seed 42 is representative; all seeds appear.
-- Atomic recovery states are saved about every five minutes after complete
-  episodes and updates. They include optimizer, replay, environment, last
-  observation, RNGs, counters, validation history and consumed budget.
-- Only the active resumable state is retained. Data, preprocessing, weights,
-  scenarios, objective, dependencies and source are fingerprinted. Incompatible
-  resumes fail. MPS recovery is not promised bitwise identical. Discarded recorded
-  interactions remain labelled rather than silently entering reward trends.
+| Split | Policy | Mean 7-Day Cost | vs. Market | `grid` | `charge` | `jump` | Weeks Won |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Val (24w Jan) | **Residual PPO** | **`0.03752`** | **−3.37%** | **`0.2989`** | `0.0000` | **`0.00123`** | **24 / 24** |
+| Val (24w Jan) | Market | `0.03883` | — | `0.3094` | `0.0000` | `0.00123` | — |
+| Val (24w Jan) | Capacity Rule | `0.04256` | +9.61% | `0.2993` | `0.0397` | `0.00141` | — |
+| Test (52w Feb–Mar) | **Residual PPO** | **`0.01533`** | **−3.51%** | **`0.1218`** | `0.0001` | **`0.00058`** | **52 / 52** |
+| Test (52w Feb–Mar) | Market | `0.01589` | — | `0.1261` | `0.0001` | `0.00062` | — |
+| Test (52w Feb–Mar) | Capacity Rule | `0.01846` | +16.14% | `0.1233` | `0.0233` | `0.00072` | — |
 
-## Deliverables and interpretation
+On 14-day continuous diagnostic rollouts (`modeltesting.ipynb`, `severe`
+capacity across `2022-01-02`, `2022-01-16`, `2022-02-05`), PPO shaves
+**931–1,430 kWh** of grid overload per 14-day window while staying within
+`+0.016` to `+0.027 NOK/kWh` of average market prices.
 
-New outputs live in ignored `runs/pricing_checkpoint_v1/`:
-
-- `settings.json`, `preflight.json`, `audit.json`: provenance/correctness checks.
-- `status.json`, per-fit progress/history and `episodes.sqlite3`: live inspection.
-- Six best policies, fit summaries and a selection manifest frozen before testing.
-- `evaluation/`: all six policies and baselines under old, upgraded, reserved
-  upgraded and upgraded price-free dynamics.
-- `comparison.json`: 5,000 paired moving-block resamples, seven-day primary with
-  three-/fourteen-day sensitivity. Scenarios and policy seeds are averaged within
-  day before sampling; simulator seeds remain sensitivity cases.
-- `diagnostics/`: sampled Q values versus same-policy model continuations, and a
-  labelled 24-hour continuation beyond the consumer training horizon.
-- Learning, component, demand/price and comparison plots plus `REPORT.md`.
-
-Baselines are minimum/maximum constants, validation-selected constants per
-scenario, rounded cohort-weighted market prices, a capacity rule, one-hour greedy
-control and best constant per episode. The latter is a model-based oracle only
-within the constant-price family.
-
-A reliable training improvement requires a negative cost-difference interval under
-both common upgraded and reserved dynamics. A switching claim also requires
-beating the constant-price oracle. Stress, peaks, household energy/charges,
-occupancy, jumps and switching are reported separately. Negative results close
-this predefined study too; no extra fits are automatically scheduled.
-
-The reviewed `Papers/1812.09567v1.pdf` supports history-dependent consumer states;
-its simulated backlog/minimum-consumption assumptions are not transferred. Later
-survey answers are assumed stable retrospectively; weather is regional reanalysis.
-Previously viewed months/seeds remain retrospective evidence. Results establish
-neither causal response, measured welfare, retail viability nor adaptive-weight
-superiority over fixed weights.
+Results remain model-based retrospective evaluations under frozen simulator
+dynamics; they do not establish causal consumer elasticity or physical feeder
+stability.

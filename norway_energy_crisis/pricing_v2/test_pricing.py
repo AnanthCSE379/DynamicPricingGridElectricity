@@ -50,7 +50,7 @@ from .objective import (
     stress_cost,
 )
 from .io import save_json
-from . import train
+from . import train, train_ppo
 from .audit import simulator_audit
 from .report import write_report, value_audit, continuation_audit
 
@@ -508,6 +508,32 @@ class PricingTests(unittest.TestCase):
                 any("essential power" in m.label.lower() for m in app.metric)
             )
         env.close()
+
+    def test_residual_ppo_env_telescoping_and_policy(self):
+        env = train_ppo.ResidualPriceEnv(
+            self.provider, self.engine, self.scenarios, self.folder / "ppo_cache"
+        )
+        self.assertEqual(env.observation_space.shape, (143,))
+        obs, _ = env.reset(seed=42, options={"episode_index": 0, "scenario_index": 1})
+        self.assertEqual(obs.shape, (143,))
+        self.assertTrue(np.isfinite(obs).all())
+        total_reward = 0.0
+        for hour in range(HORIZON):
+            action = np.array([0.25 if hour % 24 in (7, 8, 17, 18) else -0.1])
+            obs, reward, terminated, truncated, info = env.step(action)
+            total_reward += reward
+            self.assertFalse(truncated)
+            self.assertEqual(terminated, hour == HORIZON - 1)
+        self.assertAlmostEqual(total_reward, -100.0 * info["cost"], places=9)
+        model = train_ppo.make_ppo(env, seed=42, ppo_device="cpu")
+        obs, _ = env.reset(seed=42, options={"episode_index": 0, "scenario_index": 0})
+        action, _ = model.predict(obs, deterministic=True)
+        self.assertLess(abs(float(action.ravel()[0])), 0.05)
+        summary = train_ppo.evaluate_policy(
+            env, lambda e, o: e.market_action(), indices=[0]
+        )
+        self.assertEqual(summary["cases"], len(self.scenarios))
+        self.assertIn("grid", summary["terms"])
 
 
 if __name__ == "__main__":

@@ -60,10 +60,13 @@ jobs:
       - name: Verify dependency consistency
         run: python -m pip check
 
-      - name: Verify Makefile entry points
+      - name: Verify Makefile and CLI entry points
         run: |
           make help
+          make ppo-status PYTHON=python PPO_OUTPUT="${{ runner.temp }}/no-local-data"
           make pricing-status PYTHON=python PRICING_OUTPUT="${{ runner.temp }}/no-local-data"
+          python -m norway_energy_crisis.pricing_v2.train_ppo --help > /dev/null
+          python -m norway_energy_crisis.response_v2.train --help > /dev/null
 
       # Tests generate their own data, weather and checkpoints. No private files
       # or long-running research training are needed on the hosted CPU runner.
