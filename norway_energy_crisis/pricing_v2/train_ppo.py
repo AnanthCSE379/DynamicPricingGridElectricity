@@ -85,9 +85,7 @@ class ResidualPriceEnv(gym.Env):
             [provider.preprocessor.scales[m].sum() for m in self.area_masks],
             dtype=np.float64,
         )
-        self.training_median = float(
-            provider.preprocessor.state["price_band_edges"][1]
-        )
+        self.training_median = float(provider.preprocessor.state["price_band_edges"][1])
         self.reference_cache = ReferenceCache(provider, engine, cache_dir)
         self.action_space = gym.spaces.Box(
             low=-1.0, high=1.0, shape=(1,), dtype=np.float32
@@ -403,12 +401,8 @@ class ResidualPriceEnv(gym.Env):
 
 
 def summarize_rows(rows):
-    terms = {
-        k: float(np.mean([r["terms"][k] for r in rows])) for k in rows[0]["terms"]
-    }
-    stats = {
-        k: float(np.mean([r["stats"][k] for r in rows])) for k in rows[0]["stats"]
-    }
+    terms = {k: float(np.mean([r["terms"][k] for r in rows])) for k in rows[0]["terms"]}
+    stats = {k: float(np.mean([r["stats"][k] for r in rows])) for k in rows[0]["stats"]}
     by_scenario = {}
     for scen in sorted({r["scenario"] for r in rows}):
         sub = [r for r in rows if r["scenario"] == scen]

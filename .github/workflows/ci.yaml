@@ -68,9 +68,15 @@ jobs:
           python -m norway_energy_crisis.pricing_v2.train_ppo --help > /dev/null
           python -m norway_energy_crisis.response_v2.train --help > /dev/null
 
+      - name: Check formatting (black)
+        run: make format-check PYTHON=python
+
+      - name: Check lint (ruff)
+        run: make lint PYTHON=python
+
       # Tests generate their own data, weather and checkpoints. No private files
       # or long-running research training are needed on the hosted CPU runner.
-      - name: Check formatting, lint and all discovered tests
+      - name: Run all discovered tests
         env:
           MPLCONFIGDIR: ${{ runner.temp }}/matplotlib
-        run: make check PYTHON=python
+        run: make test PYTHON=python

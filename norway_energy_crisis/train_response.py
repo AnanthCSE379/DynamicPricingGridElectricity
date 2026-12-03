@@ -458,9 +458,9 @@ def train_run(
             if horizon >= 6:
                 k = max(1, horizon // 4)
                 pred_trend = predicted[:, -k:].mean(1) - predicted[:, :k].mean(1)
-                target_trend = (
-                    batch["target"][:, -k:].mean(1) - batch["target"][:, :k].mean(1)
-                )
+                target_trend = batch["target"][:, -k:].mean(1) - batch["target"][
+                    :, :k
+                ].mean(1)
                 drift_sq = torch.mean((pred_trend - target_trend) ** 2)
             else:
                 drift_sq = torch.tensor(0.0, device=predicted.device)

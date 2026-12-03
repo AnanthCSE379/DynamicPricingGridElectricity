@@ -109,9 +109,9 @@ def continuation_audit(data, env, policies, path):
             for name, policy in policies.items():
                 original = rollout_episode(env, policy, int(index), scenario)
                 controlled = env.history.copy()
-                reference = env.reference_cache.get(
-                    int(index), EPISODE_DAYS - 1
-                )[1].copy()
+                reference = env.reference_cache.get(int(index), EPISODE_DAYS - 1)[
+                    1
+                ].copy()
                 capacity = np.asarray(env.scenario.capacity_kw)
                 controlled_values, reference_values = [], []
                 for offset in range(HORIZON, HORIZON + 24):
@@ -365,9 +365,7 @@ def write_report(output, selection, comparisons, results):
                 f"{stats['charge_change_nok']:+.2f} |"
             )
     primary_key = (
-        "new_minus_old"
-        if "new_minus_old" in comparisons["new"]
-        else "new_minus_market"
+        "new_minus_old" if "new_minus_old" in comparisons["new"] else "new_minus_market"
     )
     primary = comparisons["new"][primary_key]["7"]
     sensitivity = comparisons["reserved"][primary_key]["7"]

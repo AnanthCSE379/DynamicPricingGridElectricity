@@ -62,9 +62,7 @@ def has_incumbent(folder):
     )
 
 
-def signature(
-    data, budget_hours, slot_seconds, incumbent, future_temperatures=False
-):
+def signature(data, budget_hours, slot_seconds, incumbent, future_temperatures=False):
     return {
         "data": data.fingerprint,
         "sources": {

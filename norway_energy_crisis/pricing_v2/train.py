@@ -124,9 +124,7 @@ def preflight(
             [p.detach().cpu().clone() for p in m.parameters()] for m in engine.models
         ]
         predicted = engine.predict(env.history, 0.7, env.episode.future_calendar[0])
-        cpu = ResponseEngine(
-            data, family, "cpu", old_root=old_root, new_root=new_root
-        )
+        cpu = ResponseEngine(data, family, "cpu", old_root=old_root, new_root=new_root)
         expected = cpu.predict(env.history, 0.7, env.episode.future_calendar[0])
         np.testing.assert_allclose(predicted, expected, rtol=3e-3, atol=3e-4)
         with tempfile.TemporaryDirectory() as temporary:

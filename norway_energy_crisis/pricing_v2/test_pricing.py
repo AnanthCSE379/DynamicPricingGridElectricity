@@ -162,9 +162,7 @@ class PricingTests(unittest.TestCase):
         large_jump = jump_cost(1.5, [0.5, 0.5], area)
         self.assertGreater(small_steps, 0.0)
         self.assertLess(small_steps, large_jump)
-        self.assertAlmostEqual(
-            jump_cost(2.0, [0.05, 0.05], area), 1.0, places=10
-        )
+        self.assertAlmostEqual(jump_cost(2.0, [0.05, 0.05], area), 1.0, places=10)
         self.assertEqual(NORMALIZATION, 7.0 + JUMP_WEIGHT)
 
     def test_daily_reveal_has_no_price_reference_or_account_leakage(self):

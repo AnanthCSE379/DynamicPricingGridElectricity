@@ -55,9 +55,7 @@ class EpisodeProvider:
     - The environment requests day two only after completing hour 24.
     """
 
-    def __init__(
-        self, data, split, selection_file=None, use_future_temperature=False
-    ):
+    def __init__(self, data, split, selection_file=None, use_future_temperature=False):
         require(split in ("train", "validation", "test"), "Unknown partition.")
         if split == "test":
             import json
