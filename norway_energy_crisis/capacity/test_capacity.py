@@ -332,9 +332,15 @@ class CapacityTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(first["cases"], 6)
         averaged = average_results([first, second, first])
-        self.assertEqual(averaged["means"], first["means"])
+        self.assertEqual(set(averaged["means"]), set(first["means"]))
+        for key, expected in first["means"].items():
+            actual = averaged["means"][key]
+            if expected is None:
+                self.assertIsNone(actual)
+            else:
+                self.assertAlmostEqual(actual, expected, places=12)
         intervals = paired_daily(averaged, first)
-        self.assertEqual(intervals["7"]["ci95"], [0.0, 0.0])
+        np.testing.assert_allclose(intervals["7"]["ci95"], [0.0, 0.0], atol=1e-12)
         self.assertEqual(intervals["7"]["days"], 2)
         self.assertEqual(intervals["7"]["repetitions"], 5000)
         bad = copy.deepcopy(first)
